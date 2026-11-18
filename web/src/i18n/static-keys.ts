@@ -19,6 +19,17 @@ For commercial licensing, please contact support@quantumnous.com
 // Static translation keys that don't get picked up by the t('...') regex.
 // These cover dynamic labels (e.g. constants, configs) that are passed into t at runtime.
 export const STATIC_I18N_KEYS = [
+  'Invalid conversation filters',
+  'Conversation record not found',
+  'Failed to load conversation records',
+  'Failed to load conversation record',
+  'Failed to load conversation session',
+  'Conversation retention must be between 1 and 3650 days',
+  'Failed to update conversation retention settings',
+  'A valid cleanup cutoff is required',
+  'Failed to start conversation cleanup',
+  'Conversation cleanup task not found',
+  'Failed to load conversation cleanup task',
   'The adjusted price is outside the supported range.',
   'This expression cannot be adjusted automatically. Keep the source price or edit it manually.',
   'Task usage metadata is unavailable. Pricing details cannot be displayed.',

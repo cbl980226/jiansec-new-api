@@ -1,0 +1,85 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import type { ApiResponse } from '@/features/profile/types'
+import type {
+  LogCleanupTaskResult,
+  LogCleanupTaskState,
+  SystemTask,
+} from '@/features/system-settings/types'
+import { api } from '@/lib/api'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
+
+import type {
+  ConversationDetail,
+  ConversationFilters,
+  ConversationPage,
+  RetentionSettings,
+} from './types'
+
+const base = '/api/conversation-retention'
+
+async function read<T>(path: string, params?: object): Promise<T> {
+  const response = params
+    ? await api.get<ApiResponse<T>>(base + path, { params })
+    : await api.get<ApiResponse<T>>(base + path)
+  const body = requireServerSuccess(response.data)
+  if (!body.data) throw createServerError(body)
+  return body.data
+}
+
+export const getRecords = (filters: ConversationFilters) =>
+  read<ConversationPage>('/records', filters)
+export const getModels = () => read<string[]>('/models')
+export const getRecord = (id: number) =>
+  read<ConversationDetail>(`/records/${id}`)
+export const getSessionRecords = (key: string, page: number) =>
+  read<ConversationPage<ConversationDetail>>(
+    `/sessions/${encodeURIComponent(key)}/records`,
+    { p: page, page_size: 20 }
+  )
+export const getRetentionSettings = () => read<RetentionSettings>('/settings')
+export const getCleanupTask = (id: string) =>
+  read<
+    SystemTask<
+      { before_timestamp: number },
+      LogCleanupTaskState,
+      LogCleanupTaskResult
+    >
+  >(`/cleanup/${encodeURIComponent(id)}`)
+
+export async function saveRetentionSettings(
+  values: RetentionSettings
+): Promise<void> {
+  requireServerSuccess((await api.put(`${base}/settings`, values)).data)
+}
+
+export async function startCleanup(beforeTimestamp: number): Promise<string> {
+  const response = requireServerSuccess(
+    (
+      await api.post<ApiResponse<{ task_id: string }>>(`${base}/cleanup`, {
+        before_timestamp: beforeTimestamp,
+      })
+    ).data
+  )
+  if (!response.data?.task_id) throw createServerError(response)
+  return response.data.task_id
+}

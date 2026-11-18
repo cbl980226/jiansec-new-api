@@ -31,6 +31,8 @@ interface MarkdownProps {
   breaks?: boolean
   children: string
   className?: string
+  /** Display text formatting without activating links, embedded media or raw HTML. */
+  formattingOnly?: boolean
 }
 
 const markdownOptions = {
@@ -720,6 +722,17 @@ const markdownParser = new Marked({
 
 markdownParser.use(...markdownExtensions)
 
+const formattingParser = new Marked({
+  ...markdownOptions,
+  renderer: {
+    html: ({ text }) => escapeHtml(text),
+    image: ({ text }) => escapeHtml(text),
+    link({ tokens }) {
+      return this.parser.parseInline(tokens)
+    },
+  },
+})
+
 function addExternalLinkAttributes(html: string, baseUrl?: string): string {
   if (typeof window === 'undefined') {
     return html
@@ -748,25 +761,18 @@ function addExternalLinkAttributes(html: string, baseUrl?: string): string {
   return template.innerHTML
 }
 
-function renderMarkdown(
-  markdown: string,
-  breaks = false,
-  baseUrl?: string
-): string {
-  const parsedHtml = markdownParser.parse(markdown, {
-    ...markdownOptions,
-    breaks,
-  })
-  const html = DOMPurify.sanitize(parsedHtml, sanitizeOptions)
-
-  return addExternalLinkAttributes(html, baseUrl)
-}
-
 export function Markdown(props: MarkdownProps) {
-  const html = useMemo(
-    () => renderMarkdown(props.children, props.breaks, props.baseUrl),
-    [props.breaks, props.children, props.baseUrl]
-  )
+  const html = useMemo(() => {
+    const parser = props.formattingOnly ? formattingParser : markdownParser
+    const parsed = parser.parse(props.children, {
+      ...markdownOptions,
+      breaks: props.breaks ?? false,
+    })
+    const sanitized = DOMPurify.sanitize(parsed, sanitizeOptions)
+    return props.formattingOnly
+      ? sanitized
+      : addExternalLinkAttributes(sanitized, props.baseUrl)
+  }, [props.children, props.breaks, props.baseUrl, props.formattingOnly])
 
   return (
     <div

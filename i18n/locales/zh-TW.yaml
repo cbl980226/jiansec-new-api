@@ -98,3 +98,5 @@ channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
 channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
+conversation_retention.failure_subject: "對話留存失敗"
+conversation_retention.failure_content: "對話留存發生異常。請求：{{.RequestID}}；階段：{{.Stage}}。AI 服務繼續執行，請依請求識別碼檢查伺服器。"

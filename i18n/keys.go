@@ -1,5 +1,10 @@
 package i18n
 
+const (
+	MsgConversationRetentionFailureSubject = "conversation_retention.failure_subject"
+	MsgConversationRetentionFailureContent = "conversation_retention.failure_content"
+)
+
 // Message keys of i18n/locales/*.yaml, for text the backend translates itself:
 // errors returned to AI clients, emails and notifications. Web console messages
 // are not listed here; the web console translates them (see common.Message).

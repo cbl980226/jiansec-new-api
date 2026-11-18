@@ -36,6 +36,7 @@ import { getOperationsSectionNavItems } from '@/features/system-settings/operati
 import { getPolicySectionNavItems } from '@/features/system-settings/request-policies/section-registry'
 import { getSecuritySectionNavItems } from '@/features/system-settings/security/section-registry.tsx'
 import { getSiteSectionNavItems } from '@/features/system-settings/site/section-registry.tsx'
+import { ROLE } from '@/lib/roles'
 
 import type { NavGroup, SidebarBadges, SidebarView } from '../types'
 
@@ -57,16 +58,19 @@ function getSystemSettingsNavGroups(
       items: [
         {
           title: t('Site & Branding'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: Settings,
           items: getSiteSectionNavItems(t),
         },
         {
           title: t('Authentication'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: Shield,
           items: getAuthSectionNavItems(t),
         },
         {
           title: t('Billing & Payment'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: CreditCard,
           badge: badges.modelPricing,
           items: getBillingSectionNavItems(t, {
@@ -75,28 +79,42 @@ function getSystemSettingsNavGroups(
         },
         {
           title: t('Models'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: Box,
           items: getModelsSectionNavItems(t),
         },
         {
           title: t('Request policies'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: Route,
           items: getPolicySectionNavItems(t),
         },
         {
           title: t('Security & Limits'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: ShieldAlert,
           items: getSecuritySectionNavItems(t),
         },
         {
           title: t('Console Content'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: Layout,
           items: getContentSectionNavItems(t),
         },
         {
           title: t('Operations'),
           icon: Wrench,
-          items: getOperationsSectionNavItems(t),
+          items: [
+            ...getOperationsSectionNavItems(t).map((item) => ({
+              ...item,
+              requiredRole: ROLE.SUPER_ADMIN,
+            })),
+            {
+              title: t('Conversation retention'),
+              url: '/system-settings/conversation-retention',
+              requiredRole: ROLE.ADMIN,
+            },
+          ],
         },
       ],
     },

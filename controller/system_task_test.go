@@ -1,18 +1,88 @@
 package controller
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestConversationCleanupScheduledTaskUsesRetentionAndReportsProgress(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	previousDB := model.DB
+	setting := operation_setting.GetConversationRetentionSetting()
+	previousSetting := *setting
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB, *setting = previousDB, previousSetting
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}, &model.ConversationRecord{}, &model.ConversationBody{}))
+	var handler service.ScheduledSystemTaskHandler = conversationCleanupHandler{}
+	var payload any
+	for _, days := range []int{90, 7} {
+		setting.RetentionDays = days
+		before := common.GetTimestamp() - int64(days)*86400
+		payload = handler.NewPayload()
+		after := common.GetTimestamp() - int64(days)*86400
+		encoded, err := common.Marshal(payload)
+		require.NoError(t, err)
+		var decoded struct {
+			BeforeTimestamp int64 `json:"before_timestamp"`
+		}
+		require.NoError(t, common.Unmarshal(encoded, &decoded))
+		assert.GreaterOrEqual(t, decoded.BeforeTimestamp, before)
+		assert.LessOrEqual(t, decoded.BeforeTimestamp, after)
+	}
+	task, err := model.CreateSystemTask(handler.Type(), payload, nil)
+	require.NoError(t, err)
+	var cutoff struct {
+		BeforeTimestamp int64 `json:"before_timestamp"`
+	}
+	require.NoError(t, task.DecodePayload(&cutoff))
+	expired := model.ConversationRecord{UserID: 1, CreatedAt: cutoff.BeforeTimestamp - 1}
+	retained := model.ConversationRecord{UserID: 1, CreatedAt: cutoff.BeforeTimestamp}
+	require.NoError(t, model.CreateConversationRecord(&expired, types.ConversationContent{}))
+	require.NoError(t, model.CreateConversationRecord(&retained, types.ConversationContent{}))
+	claimed, acquired, err := model.ClaimSystemTask(task.ID, handler.Type(), "retention-test", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	handler.Run(context.Background(), claimed, "retention-test")
+	finished, err := model.GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, finished.Status)
+	assert.Empty(t, finished.Error)
+	var state service.LogCleanupState
+	require.NoError(t, finished.DecodeState(&state))
+	assert.EqualValues(t, 1, state.Processed)
+	assert.Zero(t, state.Remaining)
+	assert.Equal(t, 100, state.Progress)
+	var result struct {
+		DeletedCount int64 `json:"deleted_count"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(finished.Result, &result))
+	assert.EqualValues(t, 1, result.DeletedCount)
+	_, err = model.GetConversationRecord(context.Background(), expired.ID)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	_, err = model.GetConversationRecord(context.Background(), retained.ID)
+	require.NoError(t, err)
+}
 
 func TestSystemTaskListFiltersAndPaginationResponse(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

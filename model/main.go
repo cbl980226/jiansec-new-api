@@ -373,6 +373,8 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&ConversationRecord{},
+		&ConversationBody{},
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},

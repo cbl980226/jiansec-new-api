@@ -45,6 +45,8 @@ interface LogsFilterToolbarProps<TData> {
   primaryFilters: ReactNode
   advancedFilters?: ReactNode
   compactMobile?: boolean
+  compactDesktop?: boolean
+  showViewOptions?: boolean
   mobilePinnedFilters?: ReactNode
   mobileFilters?: ReactNode
   mobileFilterCount?: number
@@ -183,7 +185,9 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
                 {t('Search')}
               </Button>
               {props.actionEnd}
-              <DataTableViewOptions table={props.table} />
+              {props.showViewOptions !== false && (
+                <DataTableViewOptions table={props.table} />
+              )}
             </>
           }
         >
@@ -242,15 +246,38 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
     )
   }
 
+  const resetButton = (
+    <Button
+      type='button'
+      variant={props.compactDesktop ? 'ghost' : 'outline'}
+      onClick={props.onReset}
+      disabled={!props.hasActiveFilters}
+    >
+      {t('Reset')}
+    </Button>
+  )
   return (
     <div
       className={cn(
         'bg-card/50 rounded-lg border p-2.5 sm:p-3',
+        props.compactDesktop &&
+          'border-0 bg-transparent p-0 sm:flex sm:flex-wrap sm:items-center sm:gap-3 sm:p-0',
         props.className
       )}
     >
-      <div className='flex flex-wrap items-start gap-2'>
-        <div className='grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]'>
+      <div
+        className={cn(
+          'flex flex-wrap items-start gap-2',
+          props.compactDesktop && 'sm:min-w-0 sm:flex-1'
+        )}
+      >
+        <div
+          className={cn(
+            'grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]',
+            props.compactDesktop &&
+              'sm:grid-cols-[minmax(10rem,1.4fr)_repeat(3,minmax(6rem,1fr))] sm:gap-3'
+          )}
+        >
           {props.primaryFilters}
         </div>
         {advancedToggle && (
@@ -266,18 +293,16 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
         </div>
       )}
 
-      <div className='mt-2 flex flex-wrap items-center gap-2'>
+      <div
+        className={cn(
+          'mt-2 flex flex-wrap items-center gap-2',
+          props.compactDesktop && 'sm:mt-0 sm:shrink-0'
+        )}
+      >
         {props.stats}
         <div className='ms-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2'>
           {props.actionStart}
-          <Button
-            type='button'
-            variant='outline'
-            onClick={props.onReset}
-            disabled={!props.hasActiveFilters}
-          >
-            {t('Reset')}
-          </Button>
+          {!props.compactDesktop && resetButton}
           <Button
             type='button'
             onClick={props.onSearch}
@@ -286,8 +311,11 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
             {props.searchLoading && <Loader2 className='animate-spin' />}
             {t('Search')}
           </Button>
+          {props.compactDesktop && resetButton}
           {props.actionEnd}
-          <DataTableViewOptions table={props.table} />
+          {props.showViewOptions !== false && (
+            <DataTableViewOptions table={props.table} />
+          )}
         </div>
       </div>
     </div>

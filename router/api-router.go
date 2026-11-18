@@ -340,6 +340,18 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute.GET("/self/export", middleware.UserAuth(), controller.ExportUserLogs)
 		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
 
+		conversationRoute := apiRouter.Group("/conversation-retention", middleware.DisableCache(), middleware.AdminAuth())
+		{
+			conversationRoute.GET("/records", controller.ListConversationRecords)
+			conversationRoute.GET("/models", controller.ListConversationModels)
+			conversationRoute.GET("/records/:id", controller.GetConversationRecord)
+			conversationRoute.GET("/sessions/:key/records", controller.ListConversationSession)
+			conversationRoute.GET("/settings", controller.GetConversationRetentionSettings)
+			conversationRoute.PUT("/settings", controller.UpdateConversationRetentionSettings)
+			conversationRoute.POST("/cleanup", controller.CreateConversationCleanup)
+			conversationRoute.GET("/cleanup/:id", controller.GetConversationCleanup)
+		}
+
 		systemTaskRoute := apiRouter.Group("/system-task")
 		systemTaskRoute.Use(middleware.RootAuth())
 		{

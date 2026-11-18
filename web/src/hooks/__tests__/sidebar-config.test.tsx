@@ -66,7 +66,12 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-function sidebarFor(admin?: object, user?: object, canConfigure = true) {
+function sidebarFor(
+  admin?: object,
+  user?: object,
+  canConfigure = true,
+  role: number = ROLE.USER
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -76,7 +81,7 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   useAuthStore.getState().auth.setUser({
     id: 1,
     username: 'alice',
-    role: 1,
+    role,
     permissions: { sidebar_settings: canConfigure },
     sidebar_modules: user ? JSON.stringify(user) : '',
   })
@@ -318,5 +323,21 @@ describe('model pricing badge', () => {
     ).toBeInTheDocument()
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
     expect(badgedEntries()).toHaveLength(0)
+  })
+})
+
+describe('conversation settings navigation', () => {
+  it.each([
+    [ROLE.ADMIN, '/system-settings/conversation-retention'],
+    [ROLE.SUPER_ADMIN, '/system-settings/site'],
+  ] as const)('role %s enters settings at its available page', (role, url) => {
+    const { result } = sidebarFor(undefined, undefined, true, role)
+    const entries = result.current.flatMap((group) => group.items)
+    expect(
+      entries.find((item) => item.title === 'System Settings')
+    ).toMatchObject({ url, requiredRole: ROLE.ADMIN })
+    expect(
+      entries.find((item) => item.title === 'Conversation records')
+    ).toMatchObject({ url: '/conversation-retention' })
   })
 })

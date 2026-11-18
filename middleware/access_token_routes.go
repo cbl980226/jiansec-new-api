@@ -41,6 +41,17 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // Casbin-guarded routes declare themselves through
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
+	// Conversation bodies and retention controls require an administrator's
+	// dashboard session; no existing PAT scope grants access to this content.
+	"GET /api/conversation-retention/records":               accessTokenSessionRule,
+	"GET /api/conversation-retention/models":                accessTokenSessionRule,
+	"GET /api/conversation-retention/records/:id":           accessTokenSessionRule,
+	"GET /api/conversation-retention/sessions/:key/records": accessTokenSessionRule,
+	"GET /api/conversation-retention/settings":              accessTokenSessionRule,
+	"PUT /api/conversation-retention/settings":              accessTokenSessionRule,
+	"POST /api/conversation-retention/cleanup":              accessTokenSessionRule,
+	"GET /api/conversation-retention/cleanup/:id":           accessTokenSessionRule,
+
 	// router/api-router.go: top level
 	"GET /api/models":                     accessTokenScopeRule("profile:read"),
 	"GET /api/status/test":                accessTokenScopeRule("log:read"),

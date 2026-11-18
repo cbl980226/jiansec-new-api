@@ -35,13 +35,15 @@ import { useAuthStore } from '@/stores/auth-store'
 import { CommandMenu } from '../command-menu'
 import { Search } from '../search'
 
-const adminEntries = ['Channels', 'Models', 'Users', 'Redemption Codes']
-const superAdminEntries = [
-  'System Info',
-  'Plugins',
-  'Request processing',
+const adminEntries = [
+  'Conversation records',
+  'Channels',
+  'Models',
+  'Users',
+  'Redemption Codes',
   'System Settings',
 ]
+const superAdminEntries = ['System Info', 'Plugins', 'Request processing']
 
 // jsdom lacks the Web Animations API the menu's scroll area waits on.
 const getAnimationsDescriptor = Object.getOwnPropertyDescriptor(

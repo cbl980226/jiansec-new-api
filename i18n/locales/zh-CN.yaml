@@ -98,3 +98,5 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+conversation_retention.failure_subject: "对话留存失败"
+conversation_retention.failure_content: "对话留存发生异常。请求：{{.RequestID}}；阶段：{{.Stage}}。AI 服务继续运行，请根据请求标识检查服务端。"

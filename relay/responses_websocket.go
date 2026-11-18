@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/conversation"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -84,10 +85,11 @@ type responsesWSControl struct {
 // Only the request worker reads or changes billing state. Socket readers pass
 // bounded messages to it; cancellation never performs an independent refund.
 type responsesWSCallState struct {
-	inbox    chan responsesWSMessage
-	controls chan responsesWSControl
-	done     chan struct{}
-	terminal *responsesWSMessage
+	inbox     chan responsesWSMessage
+	controls  chan responsesWSControl
+	done      chan struct{}
+	terminal  *responsesWSMessage
+	retention *conversation.Capture
 	// A nonzero closeCode ends the connection after this request.
 	closeCode   int
 	closeReason string
@@ -213,7 +215,16 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 				state.closeCode = websocket.CloseInternalServerErr
 			} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
+			} else if state.retention != nil && outgoing.kind == websocket.TextMessage {
+				state.retention.Event(outgoing.body)
 			}
+		}
+		if state.retention != nil {
+			status := http.StatusOK
+			if apiErr != nil {
+				status = apiErr.StatusCode
+			}
+			state.retention.Finish(status, true)
 		}
 		if state.closeCode != 0 {
 			s.shutdown(state.closeCode, state.closeReason)
@@ -228,6 +239,12 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 	request.ContentLength = int64(len(message))
 	request.Header.Set("Content-Type", "application/json")
 	apiErr = s.runner(request, requestID, func(c *gin.Context) *types.NewAPIError {
+		state.retention = conversation.New(c, "openai_responses")
+		if parseErr == nil {
+			state.retention.InputBytes(create.Body)
+		} else {
+			state.retention.Fail("parse")
+		}
 		if parseErr != nil {
 			return newResponsesWSInvalidRequestError(parseErr)
 		}
@@ -405,7 +422,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	// the client gets it; without a reply or report instance the events go
 	// out untouched.
 	socket := requestplugin.ResponsesSocket(c, info, func(message []byte) {
-		if err := s.writeClient(websocket.TextMessage, message); err != nil {
+		if err := s.writeCallClient(state, websocket.TextMessage, message); err != nil {
 			s.shutdown(websocket.CloseInternalServerErr, "")
 		}
 	})
@@ -560,7 +577,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if socket != nil && incoming.kind == websocket.TextMessage {
 					socket.Event(incoming.body)
 					stopErr = socket.Stopped()
-				} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
+				} else if err := s.writeCallClient(state, incoming.kind, incoming.body); err != nil {
 					s.shutdown(websocket.CloseInternalServerErr, "")
 				}
 			}
@@ -866,6 +883,14 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 		return err
 	}
 	return target.WriteMessage(kind, message)
+}
+
+func (s *responsesWSSession) writeCallClient(state *responsesWSCallState, kind int, message []byte) error {
+	err := s.writeClient(kind, message)
+	if err == nil && kind == websocket.TextMessage && state.retention != nil {
+		state.retention.Event(message)
+	}
+	return err
 }
 
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {

@@ -23,10 +23,15 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/system-settings')({
-  beforeLoad: () => {
+  beforeLoad: ({ location }) => {
     const { auth } = useAuthStore.getState()
 
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
+    const isRetentionSettings =
+      /^\/system-settings\/conversation-retention\/?$/.test(location.pathname)
+    const canManageRetention =
+      isRetentionSettings && (auth.user?.role ?? ROLE.GUEST) >= ROLE.ADMIN
+
+    if (auth.user?.role !== ROLE.SUPER_ADMIN && !canManageRetention) {
       throw redirect({
         to: '/403',
       })

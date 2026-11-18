@@ -1,5 +1,8 @@
 # English translations
 
+conversation_retention.failure_subject: "Conversation retention failed"
+conversation_retention.failure_content: "Conversation retention encountered a failure. Request: {{.RequestID}}; stage: {{.Stage}}. AI service remains available. Check the server for this request reference."
+
 # Errors returned to AI clients
 common.database_error: "Database error, please contact the administrator"
 auth.user_banned: "User has been banned"

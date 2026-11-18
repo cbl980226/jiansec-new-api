@@ -22,6 +22,57 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestConversationRetentionFailureNotifiesAdminsWithSafeLimitedSummary(t *testing.T) {
+	previousDB, previousRedis := model.DB, common.RedisEnabled
+	previousLimit, previousClient := constant.NotifyLimitCount, httpClient
+	previousDuration := constant.NotificationLimitDurationMinute
+	previousWorker := system_setting.WorkerUrl
+	fetch := system_setting.GetFetchSetting()
+	previousFetch := *fetch
+	t.Cleanup(func() {
+		model.DB, common.RedisEnabled = previousDB, previousRedis
+		constant.NotifyLimitCount, httpClient = previousLimit, previousClient
+		constant.NotificationLimitDurationMinute = previousDuration
+		system_setting.WorkerUrl, *fetch = previousWorker, previousFetch
+	})
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.User{}))
+	model.DB, common.RedisEnabled = database, false
+	constant.NotifyLimitCount = 1
+	constant.NotificationLimitDurationMinute = 60
+
+	var received []WebhookPayload
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload WebhookPayload
+		if err := common.DecodeJson(r.Body, &payload); err == nil {
+			received = append(received, payload)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	httpClient, system_setting.WorkerUrl = server.Client(), ""
+	fetch.EnableSSRFProtection = false
+	for i, role := range []int{common.RoleAdminUser, common.RoleCommonUser} {
+		setting, err := common.Marshal(dto.UserSetting{NotifyType: dto.NotifyTypeWebhook, WebhookUrl: server.URL, Language: "en"})
+		require.NoError(t, err)
+		require.NoError(t, database.Create(&model.User{Id: 49000 + i, Username: fmt.Sprintf("retention-%d", i), AffCode: fmt.Sprintf("ret-%d", i), Role: role, Status: common.UserStatusEnabled, Setting: string(setting)}).Error)
+	}
+	notifyLimitStore.Delete("49000:conversation_retention_failure")
+	t.Cleanup(func() { notifyLimitStore.Delete("49000:conversation_retention_failure") })
+	NotifyConversationRetentionFailure("req-safe-123", "SQL insert original private conversation")
+	NotifyConversationRetentionFailure("req-secret", "storage")
+	require.Len(t, received, 1)
+	assert.Equal(t, "conversation_retention_failure", received[0].Type)
+	assert.Contains(t, received[0].Content, "req-safe-123")
+	assert.Contains(t, received[0].Content, "capture")
+	assert.NotContains(t, received[0].Content, "private conversation")
+}
+
 // A low-balance reminder goes out once, on the charge that takes a wallet or
 // subscription balance below the threshold. A balance already below it earns
 // nothing more until a top-up lifts it back above the line. The site switch

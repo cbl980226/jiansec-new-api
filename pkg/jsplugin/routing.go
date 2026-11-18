@@ -491,6 +491,7 @@ var reservedRouteNamespaces = []string{
 	"/system-info",
 	"/task-plugins",
 	"/usage-logs",
+	"/conversation-retention",
 	"/users",
 	"/wallet",
 }

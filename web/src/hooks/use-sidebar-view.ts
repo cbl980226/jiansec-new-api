@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { resolveSidebarView } from '@/components/layout/lib/sidebar-view-registry'
 import type {
   NavGroup,
+  NavItem,
   ResolvedSidebarView,
   SidebarBadges,
 } from '@/components/layout/types'
@@ -77,7 +78,24 @@ export function useSidebarView(): ResolvedSidebarView {
     return {
       key: view.id,
       view,
-      navGroups: view.getNavGroups(t, badges),
+      navGroups: view
+        .getNavGroups(t, badges)
+        .map((group) => ({
+          ...group,
+          items: group.items.flatMap((item): NavItem[] => {
+            const role = userRole ?? ROLE.GUEST
+            if (item.requiredRole !== undefined && role < item.requiredRole) {
+              return []
+            }
+            if (!item.items) return [item]
+            const items = item.items.filter(
+              (child) =>
+                child.requiredRole === undefined || role >= child.requiredRole
+            )
+            return items.length ? [{ ...item, items }] : []
+          }),
+        }))
+        .filter((group) => group.items.length > 0),
     }
   }
 

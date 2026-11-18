@@ -8,10 +8,37 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 )
+
+const conversationRetentionFailureNotice = "conversation_retention_failure"
+
+// NotifyConversationRetentionFailure only accepts a safe stage code and request
+// reference. Callers must never pass response content, credentials or raw errors.
+func NotifyConversationRetentionFailure(requestID, stage string) {
+	switch stage {
+	case "capture", "parse", "queue", "storage", "cleanup":
+	default:
+		stage = "capture"
+	}
+	if len(requestID) > 128 {
+		requestID = requestID[:128]
+	}
+	requestID = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return -1
+	}, requestID)
+	common.SysError(common.LogText("conversation retention failed: request=%s stage=%s", requestID, stage))
+	notifyAdmins(conversationRetentionFailureNotice, func(_ int, _ dto.UserSetting) bool { return true }, func(lang string) (string, string) {
+		params := map[string]any{"RequestID": requestID, "Stage": stage}
+		return i18n.Translate(lang, i18n.MsgConversationRetentionFailureSubject), i18n.Translate(lang, i18n.MsgConversationRetentionFailureContent, params)
+	})
+}
 
 // NotifyChannelWatchers sends a channel notice (a channel disabled or enabled
 // automatically, or a test of all channels finished) to every administrator
@@ -45,6 +72,10 @@ func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSet
 		Select("id", "email", "role", "status", "setting").
 		Where("status = ? AND role >= ?", common.UserStatusEnabled, common.RoleAdminUser).
 		Find(&users).Error; err != nil {
+		if notifyType == conversationRetentionFailureNotice {
+			common.SysError(common.LogText("conversation retention notification failed: administrator lookup unavailable"))
+			return 0
+		}
 		common.SysLog(common.LogText("failed to query administrators to notify: %s", err.Error()))
 		return 0
 	}
@@ -57,6 +88,10 @@ func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSet
 		}
 		subject, content := render(userSetting.Language)
 		if err := NotifyUser(user.Id, user.Email, userSetting, dto.NewNotify(notifyType, subject, content, nil)); err != nil {
+			if notifyType == conversationRetentionFailureNotice {
+				common.SysError(common.LogText("conversation retention notification failed: delivery unavailable for user %d", user.Id))
+				continue
+			}
 			common.SysLog(common.LogText("failed to send notice %s to user %d: %s", notifyType, user.Id, err.Error()))
 			continue
 		}

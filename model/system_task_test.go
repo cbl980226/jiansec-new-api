@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/glebarez/sqlite"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +18,182 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 )
+
+// This fixture lets the database reject metadata deletion after body deletion,
+// proving that cleanup rolls the entire batch back on a storage failure.
+type conversationCleanupHold struct {
+	ID       int64 `gorm:"primaryKey"`
+	RecordID int64
+	Record   ConversationRecord `gorm:"foreignKey:RecordID;constraint:OnDelete:RESTRICT"`
+}
+
+// Frozen persistent user/option fields from the latest upstream release at the
+// time of this change, v1.0.0-rc.51 (2026-11-13). Sources:
+// https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.51/model/user.go
+// https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.51/model/option.go
+type retentionReleasedUser struct {
+	Id                   int
+	Username             string         `gorm:"unique;index"`
+	Password             string         `gorm:"not null"`
+	DisplayName          string         `gorm:"index"`
+	Role                 int            `gorm:"type:int;default:1"`
+	Status               int            `gorm:"type:int;default:1"`
+	Email                string         `gorm:"index"`
+	GitHubId             string         `gorm:"column:github_id;index"`
+	DiscordId            string         `gorm:"column:discord_id;index"`
+	OidcId               string         `gorm:"column:oidc_id;index"`
+	WeChatId             string         `gorm:"column:wechat_id;index"`
+	TelegramId           string         `gorm:"column:telegram_id;index"`
+	AccessToken          *string        `gorm:"type:char(32);column:access_token;uniqueIndex"`
+	AccessTokenCreatedAt *int64         `gorm:"type:bigint;column:access_token_created_at"`
+	Quota                int            `gorm:"type:int;default:0"`
+	UsedQuota            int            `gorm:"type:int;default:0;column:used_quota"`
+	RequestCount         int            `gorm:"type:int;default:0"`
+	Group                string         `gorm:"type:varchar(64);default:'default'"`
+	AffCode              string         `gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
+	AffCount             int            `gorm:"type:int;default:0;column:aff_count"`
+	AffQuota             int            `gorm:"type:int;default:0;column:aff_quota"`
+	AffHistoryQuota      int            `gorm:"type:int;default:0;column:aff_history"`
+	InviterId            int            `gorm:"type:int;column:inviter_id;index"`
+	DeletedAt            gorm.DeletedAt `gorm:"index"`
+	LinuxDOId            string         `gorm:"column:linux_do_id;index"`
+	Setting              string         `gorm:"type:text;column:setting"`
+	Remark               string         `gorm:"type:varchar(255)"`
+	StripeCustomer       string         `gorm:"type:varchar(64);column:stripe_customer;index"`
+	CreatedAt            int64          `gorm:"autoCreateTime;column:created_at"`
+	LastLoginAt          int64          `gorm:"default:0;column:last_login_at"`
+	AuthVersion          int64          `gorm:"type:bigint;not null;default:1;column:auth_version"`
+}
+
+func (retentionReleasedUser) TableName() string { return "history_test_users" }
+
+type retentionReleasedOption struct {
+	Key   string `gorm:"primaryKey"`
+	Value string
+}
+
+func (retentionReleasedOption) TableName() string { return "history_test_options" }
+
+func TestConversationRetentionDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			for _, upgrade := range []bool{false, true} {
+				t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+					db := useSystemTaskMatrixDB(t, dialect)
+					ctx := context.Background()
+					if dialect == "sqlite" {
+						require.NoError(t, db.Exec("PRAGMA foreign_keys = ON").Error)
+					}
+					t.Cleanup(func() {
+						require.NoError(t, db.Migrator().DropTable(&conversationCleanupHold{}, &ConversationBody{}, &ConversationRecord{}, &retentionReleasedUser{}, &retentionReleasedOption{}))
+					})
+					if upgrade {
+						require.NoError(t, db.AutoMigrate(&retentionReleasedUser{}, &retentionReleasedOption{}))
+						require.NoError(t, db.Create(&retentionReleasedUser{Id: 71, Username: "release-owner", Password: "placeholder-hash", AffCode: "release-aff", Quota: 1234, Setting: `{"language":"zh"}`}).Error)
+						require.NoError(t, db.Create(&retentionReleasedOption{Key: "SystemName", Value: "new-api"}).Error)
+					}
+					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+
+					content := types.ConversationContent{
+						Input:  []types.ConversationPart{{Role: "user", Kind: "text", Text: strings.Repeat("界", 21845) + "a"}},
+						Output: []types.ConversationPart{{Role: "assistant", Kind: "text", Text: strings.Repeat("\"\n", 32768)}},
+					}
+					old := ConversationRecord{UserID: 71, RequestID: "old-budget", Tool: "editor", SessionID: "session-1", CreatedAt: 999}
+					require.NoError(t, CreateConversationRecord(&old, content))
+					boundary := ConversationRecord{UserID: 71, RequestID: "at-boundary", CreatedAt: 1000}
+					require.NoError(t, CreateConversationRecord(&boundary, types.ConversationContent{}))
+					// Repeated startup migrations preserve data as well as the wider JSON
+					// column (the two UTF-8 budgets plus escaping exceed MySQL TEXT).
+					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+					read, err := GetConversationRecord(ctx, old.ID)
+					require.NoError(t, err)
+					assert.Equal(t, content, read.ConversationContent)
+					assert.Equal(t, old.ConversationKey, read.ConversationKey)
+
+					// A body write failure must not leave a metadata-only record.
+					require.NoError(t, db.Create(&ConversationBody{RecordID: 99001, Content: `{}`}).Error)
+					failed := ConversationRecord{ID: 99001, UserID: 72, RequestID: "body-write-failed"}
+					require.Error(t, CreateConversationRecord(&failed, content))
+					_, total, err := ListConversationRecords(ctx, ConversationFilter{UserID: 72}, 0, 20)
+					require.NoError(t, err)
+					assert.Zero(t, total)
+					require.NoError(t, db.Delete(&ConversationBody{}, "record_id = ?", 99001).Error)
+
+					require.NoError(t, db.AutoMigrate(&conversationCleanupHold{}))
+					require.NoError(t, db.Create(&conversationCleanupHold{RecordID: old.ID}).Error)
+					_, err = DeleteExpiredConversationsBatch(ctx, 1000, 100)
+					require.Error(t, err)
+					read, err = GetConversationRecord(ctx, old.ID)
+					require.NoError(t, err)
+					assert.Equal(t, content, read.ConversationContent, "body deletion must roll back with metadata deletion")
+					require.NoError(t, db.Migrator().DropTable(&conversationCleanupHold{}))
+
+					count, err := CountExpiredConversations(ctx, 1000)
+					require.NoError(t, err)
+					assert.EqualValues(t, 1, count)
+					deleted, err := DeleteExpiredConversationsBatch(ctx, 1000, 100)
+					require.NoError(t, err)
+					assert.EqualValues(t, 1, deleted)
+					_, err = GetConversationRecord(ctx, old.ID)
+					assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+					read, err = GetConversationRecord(ctx, boundary.ID)
+					require.NoError(t, err)
+					assert.Equal(t, "at-boundary", read.RequestID)
+					var remainingBodies int64
+					require.NoError(t, db.Model(&ConversationBody{}).Count(&remainingBodies).Error)
+					assert.EqualValues(t, 1, remainingBodies, "cleanup leaves no detached bodies")
+					first := ConversationRecord{UserID: 73, Tool: "editor", SessionID: "summary-session", CreatedAt: 2000, Model: "first-model"}
+					latest := ConversationRecord{UserID: 73, Tool: "editor", SessionID: "summary-session", CreatedAt: 2001, Model: "latest-model"}
+					independent := ConversationRecord{UserID: 73, Tool: "editor", CreatedAt: 2001, Model: "latest-model"}
+					require.NoError(t, CreateConversationRecord(&first, types.ConversationContent{Input: []types.ConversationPart{{Role: "user", Kind: "text", Text: "最早的问题"}}}))
+					require.NoError(t, CreateConversationRecord(&latest, types.ConversationContent{Input: []types.ConversationPart{{Role: "user", Kind: "text", Text: "后续问题"}}}))
+					require.NoError(t, CreateConversationRecord(&independent, types.ConversationContent{}))
+					summaries, total, err := ListConversationRecords(ctx, ConversationFilter{UserID: 73}, 0, 1)
+					require.NoError(t, err)
+					require.EqualValues(t, 2, total)
+					require.Len(t, summaries, 1)
+					assert.Equal(t, independent.ID, summaries[0].ID, "equal timestamps use the record ID as a stable tie-break")
+					assert.Empty(t, summaries[0].Title)
+					summaries, total, err = ListConversationRecords(ctx, ConversationFilter{UserID: 73}, 1, 1)
+					require.NoError(t, err)
+					require.EqualValues(t, 2, total)
+					require.Len(t, summaries, 1)
+					assert.Equal(t, latest.ID, summaries[0].ID)
+					assert.Equal(t, "最早的问题", summaries[0].Title)
+					assert.EqualValues(t, 2, summaries[0].RequestCount)
+					assert.Equal(t, []string{"first-model", "latest-model"}, summaries[0].Models)
+					summaries, total, err = ListConversationRecords(ctx, ConversationFilter{UserID: 73, Model: "first-model", EndTimestamp: 2000}, 0, 20)
+					require.NoError(t, err)
+					require.EqualValues(t, 1, total)
+					require.Len(t, summaries, 1)
+					assert.Equal(t, latest.ID, summaries[0].ID)
+					assert.EqualValues(t, 2, summaries[0].RequestCount)
+					assert.Equal(t, "最早的问题", summaries[0].Title)
+					assert.Equal(t, []string{"first-model", "latest-model"}, summaries[0].Models)
+					names, err := ListConversationModels(ctx)
+					require.NoError(t, err)
+					assert.Equal(t, []string{"first-model", "latest-model"}, names)
+					if upgrade {
+						var user retentionReleasedUser
+						require.NoError(t, db.First(&user, 71).Error)
+						assert.Equal(t, "release-owner", user.Username)
+						assert.Equal(t, 1234, user.Quota)
+						assert.Equal(t, `{"language":"zh"}`, user.Setting)
+						options, err := AllOption()
+						require.NoError(t, err)
+						require.Len(t, options, 1)
+						assert.Equal(t, "new-api", options[0].Value)
+						require.Error(t, db.Create(&retentionReleasedUser{Username: "release-owner", Password: "placeholder", AffCode: "different-aff"}).Error)
+						require.Error(t, db.Create(&retentionReleasedUser{Username: "different-owner", Password: "placeholder", AffCode: "release-aff"}).Error)
+						require.Error(t, db.Create(&retentionReleasedOption{Key: "SystemName", Value: "duplicate"}).Error)
+					}
+				})
+			}
+		})
+	}
+}
 
 // useSystemTaskMatrixDB points DB at a fresh system_tasks table on dialect,
 // skipping MySQL and PostgreSQL unless TEST_MYSQL_DSN / TEST_POSTGRES_DSN are set.

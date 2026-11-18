@@ -42,6 +42,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +52,7 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const role = useAuthStore((state) => state.auth.user?.role ?? 0)
 
   return {
     navGroups: [
@@ -134,6 +136,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         title: t('Admin'),
         items: [
           {
+            title: t('Conversation records'),
+            url: '/conversation-retention',
+            icon: MessageSquare,
+            requiredRole: ROLE.ADMIN,
+          },
+          {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
@@ -178,10 +186,14 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
           {
             title: t('System Settings'),
-            url: '/system-settings/site',
+            url:
+              role >= ROLE.SUPER_ADMIN
+                ? '/system-settings/site'
+                : '/system-settings/conversation-retention',
             activeUrls: ['/system-settings'],
+            configUrls: ['/system-settings/site'],
             icon: Settings,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredRole: ROLE.ADMIN,
             // Model pricing lives in System Settings.
             badge: badges.modelPricing,
           },
