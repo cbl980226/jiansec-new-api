@@ -136,7 +136,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         title: t('Admin'),
         items: [
           {
-            title: t('Conversation records'),
+            title: t('Conversation audit'),
             url: '/conversation-retention',
             icon: MessageSquare,
             requiredRole: ROLE.ADMIN,

@@ -36,7 +36,7 @@ import { CommandMenu } from '../command-menu'
 import { Search } from '../search'
 
 const adminEntries = [
-  'Conversation records',
+  'Conversation audit',
   'Channels',
   'Models',
   'Users',

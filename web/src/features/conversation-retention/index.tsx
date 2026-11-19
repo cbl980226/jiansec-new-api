@@ -32,7 +32,7 @@ export function ConversationRetention() {
     return (
       <Alert variant='destructive'>
         <AlertDescription>
-          {t('Conversation retention is only available to administrators')}
+          {t('Conversation audit is only available to administrators')}
         </AlertDescription>
       </Alert>
     )
@@ -40,7 +40,7 @@ export function ConversationRetention() {
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>
-        {t('Conversation records')}
+        {t('Conversation audit')}
       </SectionPageLayout.Title>
       <SectionPageLayout.Content>
         <RecordList />

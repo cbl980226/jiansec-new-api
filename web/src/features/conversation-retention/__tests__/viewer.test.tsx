@@ -110,7 +110,7 @@ it('refuses ordinary users without requesting any conversation records', () => {
   const get = vi.spyOn(api, 'get')
   renderViewer(1)
   expect(screen.getByRole('alert')).toHaveTextContent(
-    'Conversation retention is only available to administrators'
+    'Conversation audit is only available to administrators'
   )
   expect(get).not.toHaveBeenCalled()
 })
@@ -185,7 +185,7 @@ it('opens a quiet record reader with collapsed metadata and expands saved conten
   const details = await screen.findByRole('button', { name: 'Details' })
   expect(screen.queryByText('chat')).not.toBeInTheDocument()
   expect(
-    screen.getByRole('heading', { name: 'Conversation records' })
+    screen.getByRole('heading', { name: 'Conversation audit' })
   ).toBeVisible()
   expect(
     screen.queryByRole('navigation', { name: 'breadcrumb' })

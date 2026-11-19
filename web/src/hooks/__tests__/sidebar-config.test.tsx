@@ -337,7 +337,7 @@ describe('conversation settings navigation', () => {
       entries.find((item) => item.title === 'System Settings')
     ).toMatchObject({ url, requiredRole: ROLE.ADMIN })
     expect(
-      entries.find((item) => item.title === 'Conversation records')
+      entries.find((item) => item.title === 'Conversation audit')
     ).toMatchObject({ url: '/conversation-retention' })
   })
 })
