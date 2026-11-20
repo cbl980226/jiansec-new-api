@@ -205,6 +205,7 @@
 
 - 使用 Rsbuild，配置见 `rsbuild.config.ts`；脚本以 `package.json` 为准（如 `bun run dev`、`bun run build`、`bun check -b`、`bun run lint`、`bun run format`），包管理见 [3.15 依赖管理](#315-依赖管理)。
 - 代码分割与懒加载策略见 [3.4 性能](#34-性能)；资源使用合适格式与压缩，环境变量用 `.env` 且以 `VITE_` 前缀，不在代码中硬编码。
+- **格式化范围**：`bun run format` 与 `format:check` 的包装脚本按整个 `web/` 执行，追加文件参数不会缩小范围。定向格式化前读取 `scripts/format-with-protected-headers.mjs`，沿用其版权头保护方式，仅处理本次文件；这两个命令都会写入文件，共享工作区需等其他写入结束后再统一执行。
 - **发布前**：执行 typecheck、lint、format 检查，完成生产构建并检查产物体积与环境变量配置。
 
 ---
