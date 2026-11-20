@@ -1004,6 +1004,49 @@ func TestConversationListTitleSkipsContextAndFindsLaterUserQuestion(t *testing.T
 	assert.Empty(t, result.Data.Items[0].Title)
 }
 
+func TestConversationListClientSpecificTitle(t *testing.T) {
+	const question = "这个图片是啥？"
+	const desktopContext = "# AGENTS.md instructions\n\n<INSTRUCTIONS>Workspace rules</INSTRUCTIONS><environment_context>Workspace</environment_context>"
+	const titleIntro = "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt."
+	const imageResult = "[From the result of view_image (tool call call_example):]"
+	for _, tc := range []struct {
+		name, tool, input, want string
+		followedByImage         bool
+	}{
+		{"desktop question after context", "Codex Desktop", desktopContext + question, question, false},
+		{"desktop workspace instructions", "Codex Desktop", strings.Replace(desktopContext, "instructions\n", "instructions for /workspace\n", 1) + question, question, false},
+		{"desktop background prompt", "Codex Desktop", desktopContext + titleIntro + "\nGenerate a concise UI title.\n\nUser prompt:\n" + question, question, false},
+		{"quoted instructions without a prompt envelope", "Codex Desktop", titleIntro, titleIntro[:160], false},
+		{"incomplete background prompt", "Codex Desktop", desktopContext + titleIntro, "", false},
+		{"ordinary question about prompts", "Codex Desktop", "解释下面的格式\n\nUser prompt:\n示例", "解释下面的格式 User prompt: 示例", false},
+		{"other client with the same text", "Other Harness", desktopContext + question, "", false},
+		{"desktop tool image", "Codex Desktop", imageResult, "", true},
+		{"literal tool marker in a question", "Codex Desktop", imageResult, imageResult, false},
+		{"other client with the same image", "Other Harness", imageResult, imageResult, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRelayHarness(t)
+			api, adminToken, _ := newConversationAdminAPI(t, h)
+			record := model.ConversationRecord{UserID: h.userID, Tool: tc.tool, SessionID: "sample-session"}
+			parts := []types.ConversationPart{{Role: "user", Kind: "text", Text: tc.input}}
+			if tc.followedByImage {
+				parts = append(parts, types.ConversationPart{Role: "user", Kind: "media", Text: `{"type":"image_url"}`})
+			}
+			require.NoError(t, model.CreateConversationRecord(&record, types.ConversationContent{Input: parts}))
+			response := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records", adminToken, "")
+			require.Equal(t, http.StatusOK, response.Code)
+			var result struct {
+				Data struct {
+					Items []model.ConversationSummary `json:"items"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			require.Len(t, result.Data.Items, 1)
+			assert.Equal(t, tc.want, result.Data.Items[0].Title)
+		})
+	}
+}
+
 func TestConversationListTitlePreservesUserMarkup(t *testing.T) {
 	for _, tc := range []struct{ name, question string }{
 		{name: "HTML", question: `<div class="card">...</div> 请改成响应式布局`},

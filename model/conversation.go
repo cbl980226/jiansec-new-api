@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -240,7 +241,7 @@ func loadConversationTitle(ctx context.Context, anchor ConversationRecord) (stri
 			if anchor.ConversationKey != "" && (content.Purpose == "title" || content.Purpose == "compact") {
 				continue
 			}
-			if title := conversationTitle(content.Input); title != "" {
+			if title := conversationTitle(anchor.Tool, content.Input); title != "" {
 				return title, nil
 			}
 		}
@@ -249,13 +250,45 @@ func loadConversationTitle(ctx context.Context, anchor ConversationRecord) (stri
 	}
 }
 
+var codexDesktopImageResult = regexp.MustCompile(`^\[From the result of view_image \(tool call [^()\s]+\):\]$`)
+
+// codexDesktopTitleText extracts the prompt when the desktop client combines
+// workspace instructions, environment context and user text in one message.
+func codexDesktopTitleText(source string, following []types.ConversationPart) string {
+	text := source
+	if len(following) > 0 && following[0].Role == "user" && following[0].Kind == "media" && codexDesktopImageResult.MatchString(text) {
+		return ""
+	}
+	header, body, _ := strings.Cut(text, "\n")
+	header = strings.TrimSpace(header)
+	if (header == "# AGENTS.md instructions" || strings.HasPrefix(header, "# AGENTS.md instructions for ")) && strings.HasPrefix(strings.TrimSpace(body), "<INSTRUCTIONS>") {
+		_, tail, _ := strings.Cut(body, "</INSTRUCTIONS>")
+		text = strings.TrimSpace(tail)
+	}
+	if strings.HasPrefix(text, "<environment_context>") {
+		_, tail, _ := strings.Cut(text, "</environment_context>")
+		text = strings.TrimSpace(tail)
+	}
+	const titleInstructions = "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt."
+	if strings.HasPrefix(text, titleInstructions) {
+		if _, prompt, ok := strings.Cut(text, "\n\nUser prompt:\n"); ok {
+			return strings.TrimSpace(prompt)
+		}
+		return source
+	}
+	return text
+}
+
 // conversationTitle uses the user's own words, excluding agent-provided context.
-func conversationTitle(parts []types.ConversationPart) string {
-	for _, part := range parts {
+func conversationTitle(tool string, parts []types.ConversationPart) string {
+	for i, part := range parts {
 		if part.Role != "user" || part.Kind != "text" {
 			continue
 		}
 		text := strings.TrimSpace(part.Text)
+		if strings.EqualFold(tool, "Codex Desktop") {
+			text = codexDesktopTitleText(text, parts[i+1:])
+		}
 		if text == "" || strings.HasPrefix(text, "<environment_context>") || strings.HasPrefix(text, "<system-reminder>") || strings.HasPrefix(text, "# AGENTS.md") || text == "[image]" {
 			continue
 		}
