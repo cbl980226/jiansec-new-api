@@ -103,18 +103,9 @@ function getSystemSettingsNavGroups(
         },
         {
           title: t('Operations'),
+          requiredRole: ROLE.SUPER_ADMIN,
           icon: Wrench,
-          items: [
-            ...getOperationsSectionNavItems(t).map((item) => ({
-              ...item,
-              requiredRole: ROLE.SUPER_ADMIN,
-            })),
-            {
-              title: t('Conversation retention'),
-              url: '/system-settings/conversation-retention',
-              requiredRole: ROLE.ADMIN,
-            },
-          ],
+          items: getOperationsSectionNavItems(t),
         },
       ],
     },

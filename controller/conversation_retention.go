@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
@@ -85,37 +86,159 @@ func ListConversationSession(c *gin.Context) {
 }
 
 func GetConversationRetentionSettings(c *gin.Context) {
-	common.ApiSuccess(c, operation_setting.GetConversationRetentionSetting())
+	common.ApiSuccess(c, operation_setting.ConversationRetentionSnapshot())
 }
 
-func UpdateConversationRetentionSettings(c *gin.Context) {
-	var setting operation_setting.ConversationRetentionSetting
-	if err := c.ShouldBindJSON(&setting); err != nil {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Conversation retention must be between 1 and 3650 days"))
+func GetConversationAuditPolicy(c *gin.Context) {
+	common.ApiSuccess(c, operation_setting.GetConversationAuditPolicy())
+}
+
+func UpdateConversationAuditPolicy(c *gin.Context) {
+	var policy operation_setting.ConversationAuditPolicy
+	if err := c.ShouldBindJSON(&policy); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid conversation audit policy"))
 		return
 	}
-	value := strconv.Itoa(setting.RetentionDays)
-	if err := operation_setting.ValidateConversationRetentionDays(value); err != nil {
+	if saveConversationAuditPolicy(c, &policy, map[string]string{}) {
+		GetConversationAuditPolicy(c)
+	}
+}
+
+type conversationAuditSettings struct {
+	Policy    *operation_setting.ConversationAuditPolicy     `json:"policy"`
+	Retention operation_setting.ConversationRetentionSetting `json:"retention"`
+}
+
+func GetConversationAuditSettings(c *gin.Context) {
+	common.ApiSuccess(c, conversationAuditSettings{
+		Policy:    operation_setting.GetConversationAuditPolicy(),
+		Retention: operation_setting.ConversationRetentionSnapshot(),
+	})
+}
+
+func UpdateConversationAuditSettings(c *gin.Context) {
+	var settings conversationAuditSettings
+	if err := c.ShouldBindJSON(&settings); err != nil || settings.Policy == nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid conversation audit policy"))
+		return
+	}
+	if err := settings.Retention.Validate(); err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
-	if err := model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationRetentionDaysOptionKey: value}); err != nil {
+	if saveConversationAuditPolicy(c, settings.Policy, settings.Retention.Options()) {
+		GetConversationAuditSettings(c)
+	}
+}
+
+func saveConversationAuditPolicy(c *gin.Context, policy *operation_setting.ConversationAuditPolicy, options map[string]string) bool {
+	encoded, err := common.Marshal(policy)
+	if err == nil {
+		options[operation_setting.ConversationAuditPolicyOption] = string(encoded)
+		err = model.UpdateOptionsBulk(options)
+	}
+	if err == nil {
+		return true
+	}
+	var message *common.Message
+	if errors.As(err, &message) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, message)
+	} else {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to save conversation audit policy"))
+	}
+	return false
+}
+
+func UpdateConversationRetentionSettings(c *gin.Context) {
+	var input struct {
+		RetentionDays     int  `json:"retention_days"`
+		BodyRetentionDays *int `json:"body_retention_days"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Conversation retention must be between 1 and 3650 days"))
+		return
+	}
+	// Legacy clients send one period which applies to both records and bodies.
+	setting := operation_setting.ConversationRetentionSetting{RetentionDays: input.RetentionDays, BodyRetentionDays: input.RetentionDays}
+	if input.BodyRetentionDays != nil {
+		setting.BodyRetentionDays = *input.BodyRetentionDays
+	}
+	if err := setting.Validate(); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := model.UpdateOptionsBulk(setting.Options()); err != nil {
 		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to update conversation retention settings"))
 		return
 	}
-	common.ApiSuccess(c, operation_setting.GetConversationRetentionSetting())
+	GetConversationRetentionSettings(c)
 }
 
 func CreateConversationCleanup(c *gin.Context) {
-	var payload conversationCleanupPayload
-	if err := c.ShouldBindJSON(&payload); err != nil || payload.BeforeTimestamp <= 0 || payload.BeforeTimestamp > common.GetTimestamp() {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("A valid cleanup cutoff is required"))
+	var input struct {
+		Scope           string  `json:"scope"`
+		BeforeTimestamp *int64  `json:"before_timestamp"`
+		RecordIDs       []int64 `json:"record_ids"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeConversationCleanup, payload)
+	// Older dashboard clients send only the cutoff timestamp.
+	payload := model.ConversationCleanup{Scope: input.Scope}
+	if payload.Scope == "" {
+		payload.Scope = model.CleanupConversationsBefore
+	}
+	switch payload.Scope {
+	case model.CleanupConversationsBefore:
+		if input.BeforeTimestamp == nil || *input.BeforeTimestamp <= 0 || *input.BeforeTimestamp > common.GetTimestamp() || input.RecordIDs != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("A valid cleanup cutoff is required"))
+			return
+		}
+		payload.BeforeTimestamp = *input.BeforeTimestamp
+	case model.CleanupSelectedConversations:
+		if len(input.RecordIDs) > 1000 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Select up to 1000 conversations or standalone requests at a time."))
+			return
+		}
+		if input.BeforeTimestamp != nil || len(input.RecordIDs) == 0 || slices.Min(input.RecordIDs) <= 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		slices.Sort(input.RecordIDs)
+		payload.RecordIDs = slices.Compact(input.RecordIDs)
+	case model.CleanupAllConversations:
+		if input.BeforeTimestamp != nil || input.RecordIDs != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	var err error
+	payload.MaxRecordID, err = model.LatestConversationRecordID(c.Request.Context())
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to start conversation cleanup"))
 		return
+	}
+	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeConversationCleanup, payload)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to start conversation cleanup"))
+		return
+	}
+	if !created {
+		var active model.ConversationCleanup
+		if err := task.DecodePayload(&active); err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load conversation cleanup task"))
+			return
+		}
+		// A retry follows the original task's snapshot even after new records arrive.
+		if active.Scope != payload.Scope || active.BeforeTimestamp != payload.BeforeTimestamp ||
+			!slices.Equal(active.RecordIDs, payload.RecordIDs) {
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("A conversation cleanup task is already running. Try again after it finishes."))
+			return
+		}
 	}
 	common.ApiSuccess(c, gin.H{"task_id": task.TaskID})
 }

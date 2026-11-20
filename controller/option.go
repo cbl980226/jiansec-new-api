@@ -81,11 +81,24 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 	return string(jsonBytes)
 }
 
+// Conversation audit and retention controls belong to the session-only API.
+func isConversationAuditOption(key string) bool {
+	switch key {
+	case operation_setting.ConversationAuditPolicyOption, operation_setting.ConversationRetentionDaysOptionKey, operation_setting.ConversationBodyRetentionDaysOptionKey:
+		return true
+	default:
+		return false
+	}
+}
+
 func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
+		if isConversationAuditOption(k) {
+			continue
+		}
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
 			continue
 		}
@@ -200,6 +213,10 @@ func UpdateOption(c *gin.Context) {
 		option.Value = common.Interface2String(option.Value.(int))
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
+	}
+	if isConversationAuditOption(option.Key) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
 	}
 	switch option.Key {
 	case "QuotaForInviter", "QuotaForInvitee":

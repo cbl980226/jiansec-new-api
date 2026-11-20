@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/glebarez/sqlite"
 
@@ -77,6 +78,104 @@ func (retentionReleasedOption) TableName() string { return "history_test_options
 func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
+			t.Run("manual-cleanup", func(t *testing.T) {
+				db := useSystemTaskMatrixDB(t, dialect)
+				require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&ConversationBody{}, &ConversationRecord{})) })
+				ctx := context.Background()
+				rows := []ConversationRecord{
+					{UserID: 1, Tool: "editor", SessionID: "shared", CreatedAt: 100},
+					{UserID: 2, Tool: "editor", SessionID: "shared", CreatedAt: 99},
+					{UserID: 1, Tool: "editor", CreatedAt: 100},
+					{UserID: 1, Tool: "editor", SessionID: "shared", CreatedAt: 101},
+					{UserID: 1, Tool: "other", SessionID: "shared", CreatedAt: 100},
+				}
+				for i := range rows {
+					require.NoError(t, CreateConversationRecord(&rows[i], types.ConversationContent{}))
+				}
+				boundary, err := LatestConversationRecordID(ctx)
+				require.NoError(t, err)
+				later := ConversationRecord{UserID: 1, Tool: "editor", SessionID: "shared", CreatedAt: 99}
+				require.NoError(t, CreateConversationRecord(&later, types.ConversationContent{}))
+
+				selected := ConversationCleanup{Scope: CleanupSelectedConversations, RecordIDs: []int64{rows[0].ID, rows[2].ID}, MaxRecordID: boundary}
+				count, err := selected.Count(ctx)
+				require.NoError(t, err)
+				require.EqualValues(t, 3, count)
+				for range 3 {
+					deleted, err := selected.DeleteBatch(ctx, 1)
+					require.NoError(t, err)
+					require.EqualValues(t, 1, deleted)
+				}
+				before := ConversationCleanup{Scope: CleanupConversationsBefore, BeforeTimestamp: 100, MaxRecordID: boundary}
+				deleted, err := before.DeleteBatch(ctx, 100)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, deleted)
+				remaining, _, err := ListConversationRecords(ctx, ConversationFilter{}, 0, 10)
+				require.NoError(t, err)
+				require.Len(t, remaining, 2)
+				assert.Equal(t, rows[4].ID, remaining[0].ID)
+				assert.Equal(t, later.ID, remaining[1].ID)
+
+				all := ConversationCleanup{Scope: CleanupAllConversations, MaxRecordID: boundary}
+				deleted, err = all.DeleteBatch(ctx, 100)
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, deleted)
+				deleted, err = all.DeleteBatch(ctx, 100)
+				require.NoError(t, err)
+				assert.Zero(t, deleted)
+				_, err = GetConversationRecord(ctx, later.ID)
+				require.NoError(t, err)
+				var bodies []int64
+				require.NoError(t, db.Model(&ConversationBody{}).Pluck("record_id", &bodies).Error)
+				assert.Equal(t, []int64{later.ID}, bodies)
+			})
+			for _, tc := range []struct {
+				name           string
+				oldRecordTable bool
+				oldDays        string
+				wantRecord     string
+				wantBody       string
+			}{
+				{"new", false, "", "30", "7"},
+				{"old-default", true, "", "90", "90"},
+				{"old-explicit", true, "47", "47", "47"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					db := useSystemTaskMatrixDB(t, dialect)
+					t.Cleanup(func() {
+						require.NoError(t, db.Migrator().DropTable(&ConversationBody{}, &ConversationRecord{}, &Option{}))
+					})
+					require.NoError(t, db.AutoMigrate(&Option{}))
+					if tc.oldRecordTable {
+						require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+						require.NoError(t, db.Migrator().DropColumn(&ConversationRecord{}, "BodyExpired"))
+						require.NoError(t, db.Omit("BodyExpired").Create(&ConversationRecord{ID: 43, UserID: 42}).Error)
+						require.NoError(t, db.Create(&ConversationBody{RecordID: 43, Content: `{"input":[{"role":"user","kind":"text","text":"original"}],"output":[]}`}).Error)
+					}
+					if tc.oldDays != "" {
+						require.NoError(t, db.Create(&Option{Key: operation_setting.ConversationRetentionDaysOptionKey, Value: tc.oldDays}).Error)
+					}
+					for range 2 {
+						require.NoError(t, migrateConversationRetention(db))
+					}
+					for key, want := range map[string]string{
+						operation_setting.ConversationRetentionDaysOptionKey:     tc.wantRecord,
+						operation_setting.ConversationBodyRetentionDaysOptionKey: tc.wantBody,
+					} {
+						var opt Option
+						require.NoError(t, db.Where(&Option{Key: key}).First(&opt).Error)
+						assert.Equal(t, want, opt.Value)
+					}
+					if tc.oldRecordTable {
+						item, err := GetConversationRecord(context.Background(), 43)
+						require.NoError(t, err)
+						assert.False(t, item.BodyExpired)
+						require.Len(t, item.Input, 1)
+						assert.Equal(t, "original", item.Input[0].Text)
+					}
+				})
+			}
 			for _, upgrade := range []bool{false, true} {
 				t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
 					db := useSystemTaskMatrixDB(t, dialect)
@@ -92,8 +191,9 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&retentionReleasedUser{Id: 71, Username: "release-owner", Password: "placeholder-hash", AffCode: "release-aff", Quota: 1234, Setting: `{"language":"zh"}`}).Error)
 						require.NoError(t, db.Create(&retentionReleasedOption{Key: "SystemName", Value: "new-api"}).Error)
 					}
-					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
-					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+					require.NoError(t, db.AutoMigrate(&Option{}))
+					require.NoError(t, migrateConversationRetention(db))
+					require.NoError(t, migrateConversationRetention(db))
 
 					content := types.ConversationContent{
 						Input:  []types.ConversationPart{{Role: "user", Kind: "text", Text: strings.Repeat("界", 21845) + "a"}},
@@ -105,8 +205,8 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 					require.NoError(t, CreateConversationRecord(&boundary, types.ConversationContent{}))
 					// Repeated startup migrations preserve data as well as the wider JSON
 					// column (the two UTF-8 budgets plus escaping exceed MySQL TEXT).
-					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
-					require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+					require.NoError(t, migrateConversationRetention(db))
+					require.NoError(t, migrateConversationRetention(db))
 					read, err := GetConversationRecord(ctx, old.ID)
 					require.NoError(t, err)
 					assert.Equal(t, content, read.ConversationContent)
@@ -175,16 +275,35 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 					names, err := ListConversationModels(ctx)
 					require.NoError(t, err)
 					assert.Equal(t, []string{"first-model", "latest-model"}, names)
+					expiredBodies, err := ExpireConversationBodiesBatch(ctx, 2001, 1)
+					require.NoError(t, err)
+					// The oldest remaining row is the metadata boundary at 1000.
+					assert.EqualValues(t, 1, expiredBodies)
+					expiredBodies, err = ExpireConversationBodiesBatch(ctx, 2001, 100)
+					require.NoError(t, err)
+					assert.EqualValues(t, 1, expiredBodies)
+					expiredBodies, err = ExpireConversationBodiesBatch(ctx, 2001, 100)
+					require.NoError(t, err)
+					assert.Zero(t, expiredBodies)
+					session, _, err := ListConversationSession(ctx, latest.ConversationKey, 0, 20)
+					require.NoError(t, err)
+					require.Len(t, session, 2)
+					assert.True(t, session[0].BodyExpired)
+					assert.Empty(t, session[0].Input)
+					assert.False(t, session[1].BodyExpired)
+					summaries, _, err = ListConversationRecords(ctx, ConversationFilter{UserID: 73, Model: "first-model"}, 0, 20)
+					require.NoError(t, err)
+					require.Len(t, summaries, 1)
+					assert.Equal(t, "后续问题", summaries[0].Title)
 					if upgrade {
 						var user retentionReleasedUser
 						require.NoError(t, db.First(&user, 71).Error)
 						assert.Equal(t, "release-owner", user.Username)
 						assert.Equal(t, 1234, user.Quota)
 						assert.Equal(t, `{"language":"zh"}`, user.Setting)
-						options, err := AllOption()
-						require.NoError(t, err)
-						require.Len(t, options, 1)
-						assert.Equal(t, "new-api", options[0].Value)
+						var systemName Option
+						require.NoError(t, db.Where(&Option{Key: "SystemName"}).First(&systemName).Error)
+						assert.Equal(t, "new-api", systemName.Value)
 						require.Error(t, db.Create(&retentionReleasedUser{Username: "release-owner", Password: "placeholder", AffCode: "different-aff"}).Error)
 						require.Error(t, db.Create(&retentionReleasedUser{Username: "different-owner", Password: "placeholder", AffCode: "release-aff"}).Error)
 						require.Error(t, db.Create(&retentionReleasedOption{Key: "SystemName", Value: "duplicate"}).Error)

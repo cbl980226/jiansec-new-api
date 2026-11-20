@@ -1,0 +1,52 @@
+package plugins
+
+import (
+	"context"
+	"net/netip"
+	"strings"
+
+	"github.com/MoeForge/moejs"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/tidwall/sjson"
+)
+
+// IPv6 candidates come from message text. Validate their address syntax with
+// the standard parser, including compressed addresses and embedded IPv4 tails.
+func isServerIPv6(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+	if len(args) != 1 {
+		return moejs.Bool(false), nil
+	}
+	addr, err := netip.ParseAddr(args[0].String())
+	return moejs.Bool(err == nil && addr.Is6() && !addr.Unmap().IsLoopback() && !addr.Unmap().IsUnspecified()), nil
+}
+
+// InspectConversation returns matches in the original chat message fields and
+// applies individual string replacements without re-encoding other JSON values.
+func InspectConversation(ctx context.Context, body []byte, rules []map[string]string, audit *types.ConversationAudit, checkMaskedText bool) ([]byte, error) {
+	var result struct {
+		Findings []types.ConversationAuditFinding `json:"findings"`
+		Omitted  int                              `json:"omitted"`
+		Changes  []struct {
+			Path string `json:"path"`
+			Text string `json:"text"`
+		} `json:"changes"`
+	}
+	err := conversationDetector.CallInto(ctx, &result, "inspectConversation", jsplugin.RawJSON(body), rules, audit.Mode == "replace", checkMaskedText, moejs.NativeFunc(isServerIPv6))
+	if err != nil {
+		return nil, err
+	}
+	audit.Findings, audit.OmittedFindings = result.Findings, result.Omitted
+	for i := range audit.Findings {
+		audit.Findings[i].Action = "observed"
+	}
+	for _, change := range result.Changes {
+		// collectContent emits only fixed member names and array indices.
+		path := strings.ReplaceAll(strings.TrimPrefix(change.Path, "/"), "/", ".")
+		body, err = sjson.SetBytes(body, path, change.Text)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return body, nil
+}

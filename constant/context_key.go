@@ -2,6 +2,8 @@ package constant
 
 type ContextKey string
 
+const ContextKeyConversationAudit ContextKey = "conversation_audit"
+
 const (
 	ContextKeyTokenCountMeta  ContextKey = "token_count_meta"
 	ContextKeyPromptTokens    ContextKey = "prompt_tokens"

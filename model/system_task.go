@@ -231,9 +231,9 @@ func ListSystemTasks(filter SystemTaskFilter, offset, limit int) ([]*SystemTask,
 	return tasks, total, err
 }
 
-// DeleteSystemTaskHistory preserves the latest row of every type because the
-// scheduler uses it to determine when the next run is due. Active rows and rows
-// created after this cleanup's snapshot are never removed.
+// DeleteSystemTaskHistory preserves the latest row of each type and the hourly
+// retention scan used by the scheduler. Active rows and rows created after
+// this cleanup's snapshot are never removed.
 func DeleteSystemTaskHistory(filter SystemTaskFilter) (int64, error) {
 	var latestIDs []int64
 	if err := DB.Model(&SystemTask{}).Select("MAX(id)").Group("type").Pluck("MAX(id)", &latestIDs).Error; err != nil {
@@ -245,6 +245,15 @@ func DeleteSystemTaskHistory(filter SystemTaskFilter) (int64, error) {
 	var newestID int64
 	for _, id := range latestIDs {
 		newestID = max(newestID, id)
+	}
+	if filter.Type == "" || filter.Type == SystemTaskTypeConversationCleanup {
+		scanID, err := RecentConversationRetentionScanID(newestID, common.GetTimestamp()-int64(ConversationRetentionScanInterval.Seconds()))
+		if err != nil {
+			return 0, err
+		}
+		if scanID != 0 {
+			latestIDs = append(latestIDs, scanID)
+		}
 	}
 	filter.Scope = "history"
 	result := filter.query().Where("id < ? AND id NOT IN ?", newestID, latestIDs).Delete(&SystemTask{})

@@ -279,8 +279,12 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
 		return operation_setting.ValidateSystemTaskRetentionDays(value)
 	}
-	if key == operation_setting.ConversationRetentionDaysOptionKey {
+	if key == operation_setting.ConversationRetentionDaysOptionKey || key == operation_setting.ConversationBodyRetentionDaysOptionKey {
 		return operation_setting.ValidateConversationRetentionDays(value)
+	}
+	if key == operation_setting.ConversationAuditPolicyOption {
+		_, err := operation_setting.ParseConversationAuditPolicy(value)
+		return err
 	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
@@ -289,6 +293,13 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == operation_setting.ConversationRetentionDaysOptionKey {
+		// A single retention option is the legacy policy for both data classes.
+		return UpdateOptionsBulk(map[string]string{
+			key: value,
+			operation_setting.ConversationBodyRetentionDaysOptionKey: value,
+		})
+	}
 	if IsRequestPolicyOption(key) {
 		return UpdateRequestPolicyOptions(map[string]string{key: value})
 	}
@@ -395,6 +406,11 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == operation_setting.ConversationAuditPolicyOption {
+		if err := operation_setting.LoadConversationAuditPolicy(value); err != nil {
+			return err
+		}
+	}
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理

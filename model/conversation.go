@@ -7,10 +7,14 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -32,6 +36,7 @@ type ConversationRecord struct {
 	Stream          bool   `json:"stream"`
 	Truncated       bool   `json:"truncated"`
 	CaptureError    string `json:"capture_error" gorm:"size:64"`
+	BodyExpired     bool   `json:"body_expired,omitempty"`
 }
 
 type ConversationSummary struct {
@@ -57,6 +62,32 @@ type ConversationFilter struct {
 	EndTimestamp   int64  `form:"end_timestamp" binding:"gte=0"`
 	Model          string `form:"model" binding:"max=255"`
 	Tool           string `form:"tool" binding:"max=255"`
+}
+
+func migrateConversationRetention(db *gorm.DB) error {
+	// Seed the periods before altering the table. An existing capture installation
+	// without an explicit option operated with the former 90-day default.
+	existing := db.Migrator().HasTable(&ConversationRecord{})
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		recordDays := operation_setting.DefaultConversationRetentionDays
+		if existing {
+			recordDays = 90
+		}
+		record := Option{Key: operation_setting.ConversationRetentionDaysOptionKey}
+		saved := tx.Where(&record).Attrs(Option{Value: strconv.Itoa(recordDays)}).FirstOrCreate(&record)
+		if saved.Error != nil {
+			return saved.Error
+		}
+		bodyDays := strconv.Itoa(operation_setting.DefaultConversationBodyRetentionDays)
+		if existing || saved.RowsAffected == 0 {
+			bodyDays = record.Value
+		}
+		body := Option{Key: operation_setting.ConversationBodyRetentionDaysOptionKey}
+		return tx.Where(&body).Attrs(Option{Value: bodyDays}).FirstOrCreate(&body).Error
+	}); err != nil {
+		return err
+	}
+	return db.AutoMigrate(&ConversationRecord{}, &ConversationBody{})
 }
 
 func ListConversationRecords(ctx context.Context, filter ConversationFilter, offset, limit int) ([]ConversationSummary, int64, error) {
@@ -168,7 +199,8 @@ func ListConversationRecords(ctx context.Context, filter ConversationFilter, off
 func loadConversationTitle(ctx context.Context, anchor ConversationRecord) (string, error) {
 	var createdAt, id int64
 	for {
-		query := DB.WithContext(ctx).Model(&ConversationRecord{}).Select("id, created_at")
+		query := DB.WithContext(ctx).Model(&ConversationRecord{}).Select("id, created_at").
+			Where("body_expired IS NULL OR body_expired = ?", false)
 		if anchor.ConversationKey == "" || anchor.SessionID == "" {
 			query = query.Where("id = ?", anchor.ID)
 		} else {
@@ -308,17 +340,157 @@ func ListConversationSession(ctx context.Context, key string, offset, limit int)
 }
 
 func CountExpiredConversations(ctx context.Context, before int64) (int64, error) {
+	return CountConversationCleanupTargets(ctx, before, 0)
+}
+
+// ConversationCleanup is the persisted scope of a background deletion. Jobs
+// queued before manual selection was available use an empty Scope and a cutoff.
+type ConversationCleanup struct {
+	Scope               string  `json:"scope,omitempty"`
+	BeforeTimestamp     int64   `json:"before_timestamp,omitempty"`
+	BodyBeforeTimestamp int64   `json:"body_before_timestamp,omitempty"`
+	RecordIDs           []int64 `json:"record_ids,omitempty"`
+	MaxRecordID         int64   `json:"max_record_id,omitempty"`
+}
+
+const (
+	CleanupSelectedConversations      = "selected"
+	CleanupConversationsBefore        = "before"
+	CleanupAllConversations           = "all"
+	ConversationRetentionScanInterval = time.Hour
+)
+
+// RecentConversationRetentionScanID identifies the row that determines the
+// next scan deadline and must survive task history cleanup. Manual and legacy
+// cutoff-only tasks have no body cutoff.
+func RecentConversationRetentionScanID(maxID, since int64) (int64, error) {
+	rows, err := DB.Model(&SystemTask{}).Select("id", "payload").
+		Where("type = ? AND id <= ? AND updated_at > ?", SystemTaskTypeConversationCleanup, maxID, since).
+		Order("id DESC").Rows()
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var payload string
+		if err := rows.Scan(&id, &payload); err != nil {
+			return 0, err
+		}
+		if gjson.Get(payload, "body_before_timestamp").Int() > 0 && gjson.Get(payload, "scope").String() == "" {
+			return id, nil
+		}
+	}
+	return 0, rows.Err()
+}
+
+// LatestConversationRecordID bounds a manual cleanup at the time it is submitted.
+func LatestConversationRecordID(ctx context.Context) (int64, error) {
+	var id int64
+	err := DB.WithContext(ctx).Model(&ConversationRecord{}).Select("COALESCE(MAX(id), 0)").Scan(&id).Error
+	return id, err
+}
+
+func (p ConversationCleanup) records(db *gorm.DB) *gorm.DB {
+	query := db.Model(&ConversationRecord{})
+	if p.Scope != "" {
+		query = query.Where("id <= ?", p.MaxRecordID)
+	}
+	switch p.Scope {
+	case "", CleanupConversationsBefore:
+		return query.Where("created_at < ?", p.BeforeTimestamp)
+	case CleanupAllConversations:
+		return query
+	case CleanupSelectedConversations:
+		// A row represents either one standalone request or an entire session
+		// identified by the same tuple used by ListConversationRecords.
+		sessions := db.Model(&ConversationRecord{}).Select("conversation_key, user_id, tool, session_id").
+			Where("id <= ? AND id IN ? AND conversation_key <> '' AND session_id <> ''", p.MaxRecordID, p.RecordIDs)
+		return query.Where("id IN ? OR (conversation_key, user_id, tool, session_id) IN (?)", p.RecordIDs, sessions)
+	default:
+		return query.Where("1 = 0")
+	}
+}
+
+func CountConversationCleanupTargets(ctx context.Context, recordBefore, bodyBefore int64) (int64, error) {
+	return (ConversationCleanup{BeforeTimestamp: recordBefore, BodyBeforeTimestamp: bodyBefore}).Count(ctx)
+}
+
+// Count includes each record only once even when both automatic retention periods elapsed.
+func (p ConversationCleanup) Count(ctx context.Context) (int64, error) {
 	var total int64
-	err := DB.WithContext(ctx).Model(&ConversationRecord{}).Where("created_at < ?", before).Count(&total).Error
+	query := p.records(DB.WithContext(ctx))
+	if p.Scope == "" && p.BodyBeforeTimestamp > p.BeforeTimestamp {
+		query = query.Or("created_at < ? AND (body_expired IS NULL OR body_expired = ?)", p.BodyBeforeTimestamp, false)
+	}
+	err := query.Count(&total).Error
 	return total, err
 }
 
-func DeleteExpiredConversationsBatch(ctx context.Context, before int64, batchSize int) (int64, error) {
-	var deleted int64
+// ExpireConversationBodiesBatch keeps non-transcript evidence, which older
+// captures store in the same JSON envelope as the request and response.
+func ExpireConversationBodiesBatch(ctx context.Context, before int64, batchSize int) (int64, error) {
+	var expired int64
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var ids []int64
 		if err := tx.Model(&ConversationRecord{}).Where("created_at < ?", before).
-			Order("id ASC").Limit(max(1, min(batchSize, 500))).Pluck("id", &ids).Error; err != nil {
+			Where("body_expired IS NULL OR body_expired = ?", false).
+			Order("created_at, id").Limit(max(1, min(batchSize, 500))).Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		for _, id := range ids {
+			var body ConversationBody
+			if err := tx.First(&body, "record_id = ?", id).Error; err != nil {
+				return err
+			}
+			// Decode only metadata, without materializing the original transcript.
+			var metadata struct {
+				Purpose string                   `json:"purpose"`
+				Audit   *types.ConversationAudit `json:"audit"`
+			}
+			if err := common.UnmarshalJsonStr(string(body.Content), &metadata); err != nil {
+				return err
+			}
+			content, err := common.Marshal(types.ConversationContent{
+				Purpose: metadata.Purpose, Audit: metadata.Audit,
+				Input: []types.ConversationPart{}, Output: []types.ConversationPart{},
+			})
+			if err != nil {
+				return err
+			}
+			if err := tx.Model(&body).Update("content", LongText(content)).Error; err != nil {
+				return err
+			}
+		}
+		result := tx.Model(&ConversationRecord{}).Where("id IN ?", ids).Update("body_expired", true)
+		expired = result.RowsAffected
+		return result.Error
+	})
+	return expired, err
+}
+
+func DeleteExpiredConversationsBatch(ctx context.Context, before int64, batchSize int) (int64, error) {
+	return (ConversationCleanup{BeforeTimestamp: before}).DeleteBatch(ctx, batchSize)
+}
+
+func (p ConversationCleanup) DeleteBatch(ctx context.Context, batchSize int) (int64, error) {
+	var deleted int64
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ids []int64
+		query := p.records(tx)
+		if p.Scope == CleanupSelectedConversations {
+			// Keep the selected anchors until every other member has been
+			// deleted. Later batches and retries can still resolve the session.
+			query = query.Clauses(clause.OrderBy{Expression: clause.Expr{
+				SQL: "CASE WHEN id IN ? THEN 1 ELSE 0 END, id", Vars: []any{p.RecordIDs},
+			}})
+		} else {
+			query = query.Order("id")
+		}
+		if err := query.Limit(max(1, min(batchSize, 500))).Pluck("id", &ids).Error; err != nil {
 			return err
 		}
 		if len(ids) == 0 {

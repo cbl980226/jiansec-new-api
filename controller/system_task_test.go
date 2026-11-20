@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -34,8 +35,10 @@ func TestConversationCleanupScheduledTaskUsesRetentionAndReportsProgress(t *test
 	})
 	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}, &model.ConversationRecord{}, &model.ConversationBody{}))
 	var handler service.ScheduledSystemTaskHandler = conversationCleanupHandler{}
+	assert.Equal(t, time.Hour, handler.Interval())
+	setting.BodyRetentionDays = 7
 	var payload any
-	for _, days := range []int{90, 7} {
+	for _, days := range []int{90, 30} {
 		setting.RetentionDays = days
 		before := common.GetTimestamp() - int64(days)*86400
 		payload = handler.NewPayload()
@@ -57,8 +60,15 @@ func TestConversationCleanupScheduledTaskUsesRetentionAndReportsProgress(t *test
 	require.NoError(t, task.DecodePayload(&cutoff))
 	expired := model.ConversationRecord{UserID: 1, CreatedAt: cutoff.BeforeTimestamp - 1}
 	retained := model.ConversationRecord{UserID: 1, CreatedAt: cutoff.BeforeTimestamp}
+	current := model.ConversationRecord{UserID: 1, CreatedAt: common.GetTimestamp(), SessionID: "current"}
 	require.NoError(t, model.CreateConversationRecord(&expired, types.ConversationContent{}))
-	require.NoError(t, model.CreateConversationRecord(&retained, types.ConversationContent{}))
+	original := types.ConversationContent{
+		Input:  []types.ConversationPart{{Role: "user", Kind: "text", Text: "expired question"}},
+		Output: []types.ConversationPart{{Role: "assistant", Kind: "text", Text: "expired answer"}},
+		Audit:  &types.ConversationAudit{Mode: "audit", Findings: []types.ConversationAuditFinding{{Category: "password", Count: 1}}},
+	}
+	require.NoError(t, model.CreateConversationRecord(&retained, original))
+	require.NoError(t, model.CreateConversationRecord(&current, original))
 	claimed, acquired, err := model.ClaimSystemTask(task.ID, handler.Type(), "retention-test", common.GetTimestamp()+60)
 	require.NoError(t, err)
 	require.True(t, acquired)
@@ -70,7 +80,7 @@ func TestConversationCleanupScheduledTaskUsesRetentionAndReportsProgress(t *test
 	assert.Empty(t, finished.Error)
 	var state service.LogCleanupState
 	require.NoError(t, finished.DecodeState(&state))
-	assert.EqualValues(t, 1, state.Processed)
+	assert.EqualValues(t, 2, state.Processed)
 	assert.Zero(t, state.Remaining)
 	assert.Equal(t, 100, state.Progress)
 	var result struct {
@@ -80,8 +90,15 @@ func TestConversationCleanupScheduledTaskUsesRetentionAndReportsProgress(t *test
 	assert.EqualValues(t, 1, result.DeletedCount)
 	_, err = model.GetConversationRecord(context.Background(), expired.ID)
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	_, err = model.GetConversationRecord(context.Background(), retained.ID)
+	detail, err := model.GetConversationRecord(context.Background(), retained.ID)
 	require.NoError(t, err)
+	assert.True(t, detail.BodyExpired)
+	assert.Empty(t, detail.Input)
+	assert.Empty(t, detail.Output)
+	assert.Equal(t, original.Audit, detail.Audit)
+	detail, err = model.GetConversationRecord(context.Background(), current.ID)
+	require.NoError(t, err)
+	assert.Equal(t, original, detail.ConversationContent)
 }
 
 func TestSystemTaskListFiltersAndPaginationResponse(t *testing.T) {

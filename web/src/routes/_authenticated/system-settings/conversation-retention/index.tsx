@@ -16,12 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute } from '@tanstack/react-router'
-
-import { RetentionSettings } from '@/features/conversation-retention/components/retention-settings'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
 export const Route = createFileRoute(
   '/_authenticated/system-settings/conversation-retention/'
 )({
-  component: RetentionSettings,
+  beforeLoad: () => {
+    throw redirect({
+      to: '/conversation-retention',
+      search: { settings: 'retention' },
+      replace: true,
+    })
+  },
 })

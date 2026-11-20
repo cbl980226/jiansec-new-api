@@ -52,9 +52,44 @@ export interface ConversationSummary extends ConversationRecord {
 }
 
 export interface ConversationDetail extends ConversationRecord {
+  body_expired?: boolean
   purpose?: 'chat' | 'title' | 'compact'
+  audit?: ConversationAudit
   input: ConversationPart[]
   output: ConversationPart[]
+}
+
+export type AuditMode = 'off' | 'audit' | 'replace' | 'block'
+
+export interface AuditFinding {
+  category: string
+  rule: string
+  path: string
+  role?: 'user' | 'assistant' | 'tool' | 'function' | 'system' | 'developer'
+  action?: 'observed' | 'replaced' | 'blocked'
+  count: number
+}
+
+export interface ConversationAudit {
+  mode: AuditMode
+  group: string
+  inspection_failed?: boolean
+  omitted_findings?: number
+  findings: AuditFinding[]
+  attempts: {
+    destination?: string
+    channel_id?: number
+    outcome: 'blocked' | 'sent' | 'unknown' | 'not_sent'
+    content_status?: 'clear' | 'matched' | 'unchecked'
+    findings?: AuditFinding[]
+    omitted_findings?: number
+  }[]
+}
+
+export interface AuditPolicy {
+  default_mode: AuditMode
+  groups: Record<string, AuditMode>
+  rules: { name: string; pattern: string; category: 'custom' | 'api_key' }[]
 }
 
 export interface ConversationFilters {
@@ -76,4 +111,15 @@ export interface ConversationPage<T = ConversationSummary> {
 
 export interface RetentionSettings {
   retention_days: number
+  body_retention_days: number
 }
+
+export interface AuditSettings {
+  policy: AuditPolicy
+  retention: RetentionSettings
+}
+
+export type ConversationCleanupScope =
+  | { scope: 'selected'; record_ids: number[] }
+  | { scope: 'before'; before_timestamp: number }
+  | { scope: 'all' }

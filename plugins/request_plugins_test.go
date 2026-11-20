@@ -188,6 +188,27 @@ func TestRequestRedactPlugin(t *testing.T) {
 		},
 		{name: "not an api key: prose", categories: `["api_key"]`, text: "sk-learn-is-a-python-library-name, Bearer of bad news"},
 		{
+			name: "password assignment preserves quotes and adjacent text", categories: `["password"]`,
+			text:     `database password = "Synthetic pass!42", user demo_user`,
+			redacted: `database password = "[REDACTED]", user demo_user`,
+			findings: []jsplugin.TransformFinding{{Rule: "password", Category: "password", Count: 1}},
+		},
+		{
+			name: "Chinese account and password statement", categories: `["password"]`,
+			text:     "临时账号密码是 demo_user / 24681357，用后请注销。",
+			redacted: "临时账号密码是 demo_user / [REDACTED]，用后请注销。",
+			findings: []jsplugin.TransformFinding{{Rule: "password", Category: "password", Count: 1}},
+		},
+		{name: "account and password question", categories: `["password"]`, text: "请确认账号密码是否必填 / 可选。"},
+		{name: "account and password field options", categories: `["password"]`, text: "请确认账号密码是必填/选填？"},
+		{
+			name: "question containing an account and password pair", categories: `["password"]`,
+			text:     "账号密码是访客/123，这个演示账号能用吗？",
+			redacted: "账号密码是访客/[REDACTED]，这个演示账号能用吗？",
+			findings: []jsplugin.TransformFinding{{Rule: "password", Category: "password", Count: 1}},
+		},
+		{name: "deselecting passwords preserves the account and value", categories: `["email"]`, text: "账号密码 demo_user / Sample-Pass!42。"},
+		{
 			name: "ipv4", categories: `["ipv4"]`,
 			text:     "server 192.168.1.20 is down",
 			redacted: "server [REDACTED] is down",
@@ -264,6 +285,39 @@ func TestRequestRedactPlugin(t *testing.T) {
 		}`, patched)
 	})
 
+	t.Run("default password redaction preserves the account", func(t *testing.T) {
+		body := chat("临时账号密码 demo_user / Sample-Pass!42，用后请注销。")
+		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		require.Equal(t, "continue", result.Action)
+		patched, _ := applyEffects(t, body, result)
+		assert.JSONEq(t, chat("临时账号密码 demo_user / [REDACTED]，用后请注销。"), patched)
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "password", Category: "password", Count: 1}}, result.Findings)
+	})
+
+	t.Run("instance form offers passwords in Chinese and selects them by default", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+		require.True(t, found)
+		categoryField := gjson.GetBytes(plugin.Meta.ConfigSchemaJSON(), "properties.categories")
+		values := categoryField.Get("items.enum").Array()
+		titles := categoryField.Get("items.enumTitles").Array()
+		require.Len(t, titles, len(values))
+		password := slices.IndexFunc(values, func(v gjson.Result) bool { return v.String() == "password" })
+		require.NotEqual(t, -1, password)
+		assert.Contains(t, titles[password].Get("zh").String(), "密码")
+		assert.True(t, categoryField.Get(`default.#(=="password")`).Exists())
+	})
+
+	t.Run("the final check accepts the configured password replacement", func(t *testing.T) {
+		const config = `{"replacement":"[PASSWORD HIDDEN]"}`
+		body := chat("账号密码 demo_user / Sample-Pass!42，用后请注销。")
+		ingress := runRequestPlugin(t, "request-redact", "ingress", config, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		require.Equal(t, "continue", ingress.Action)
+		patched, _ := applyEffects(t, body, ingress)
+		assert.JSONEq(t, chat("账号密码 demo_user / [PASSWORD HIDDEN]，用后请注销。"), patched)
+		egress := runRequestPlugin(t, "request-redact", "egress", config, jsplugin.TransformRequest{Body: json.RawMessage(patched)})
+		assert.Equal(t, "continue", egress.Action)
+	})
+
 	t.Run("saving compiles every custom rule", func(t *testing.T) {
 		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
 		require.True(t, found)
@@ -294,6 +348,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 		ruleID string
 	}{
 		{"sensitive text brought back is rejected", `{}`, "call [REDACTED] or 13812345678", "phone"},
+		{"account with an unmasked password is rejected", `{"replacement":"[已遮盖]"}`, "账号密码 demo_user / Sample-Pass!42，用后请注销。", "password"},
 		{"a custom rule is checked too", `{"rules": [{"id": "employee", "pattern": "EMP-\\d{6}"}]}`, "EMP-123456", "employee"},
 		{"redacted text passes", `{}`, "call [REDACTED]", ""},
 		{"the final check can be off", `{"finalCheck": "off"}`, "call 13812345678", ""},
@@ -758,7 +813,7 @@ func masked(text string, result jsplugin.ReplyResult) string {
 }
 
 func TestRequestRedactReply(t *testing.T) {
-	const text = "Mail jane.doe@example.com or call +14155550123, key Bearer abcdefghijklmnop0123456789 now."
+	const text = "Mail jane.doe@example.com or call +14155550123, key Bearer abcdefghijklmnop0123456789 now. 账号密码 demo_user / Sample-Pass!42，用后请注销。"
 	// Replies pass unless the instance asks for them, or when it has nothing
 	// to mask.
 	result := runReplyHook(t, "request-redact", `{}`, true, false, text)
@@ -768,12 +823,12 @@ func TestRequestRedactReply(t *testing.T) {
 
 	result = runReplyHook(t, "request-redact", `{"replies": true}`, false, true, text)
 	assert.Equal(t, 0, result.Hold)
-	assert.Equal(t, "Mail *** or call ***, key Bearer *** now.", masked(text, result))
+	assert.Equal(t, "Mail *** or call ***, key Bearer *** now. 账号密码 demo_user / ***，用后请注销。", masked(text, result))
 	var categories []string
 	for _, mask := range result.Masks {
 		categories = append(categories, mask.Category)
 	}
-	assert.ElementsMatch(t, []string{"email", "phone", "api_key"}, categories)
+	assert.ElementsMatch(t, []string{"email", "phone", "api_key", "password"}, categories)
 
 	// A stream holds back enough text for a match split across chunks.
 	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, "id EMP-123456, call +14155550123")

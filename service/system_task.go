@@ -285,8 +285,19 @@ func runSystemTaskScheduler() {
 			if latest.Status == model.SystemTaskStatusPending || latest.Status == model.SystemTaskStatusRunning {
 				continue // an active row already exists
 			}
-			if now-latest.UpdatedAt < int64(scheduled.Interval().Seconds()) {
-				continue // not due yet
+			since := now - int64(scheduled.Interval().Seconds())
+			if latest.UpdatedAt > since {
+				if scheduled.Type() != model.SystemTaskTypeConversationCleanup {
+					continue
+				}
+				scanID, err := model.RecentConversationRetentionScanID(latest.ID, since)
+				if err != nil {
+					logger.LogWarn(context.Background(), common.LogText("system task scheduler query failed: %v", err))
+					continue
+				}
+				if scanID != 0 {
+					continue
+				}
 			}
 		}
 		if _, err := model.CreateSystemTask(scheduled.Type(), scheduled.NewPayload(), nil); err != nil {

@@ -34,6 +34,7 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatBytes, formatNumber } from '@/lib/format'
 import { resolveLocalizedText } from '@/lib/localized-text'
+import { sensitiveDataCategories } from '@/lib/sensitive-data'
 import { cn } from '@/lib/utils'
 
 import type {
@@ -67,16 +68,6 @@ const VALUE_LENGTH_LABELS: Record<string, string> = {
   string: 'Text, {{value}} characters',
   array: 'List, {{value}} items',
   object: 'Object, {{value}} fields',
-}
-
-const FINDING_CATEGORY_LABELS: Record<string, string> = {
-  email: 'Email address',
-  phone: 'Phone number',
-  id_card: 'ID card number',
-  bank_card: 'Bank card number',
-  api_key: 'API key',
-  ipv4: 'IP address',
-  custom: 'Custom rule',
 }
 
 const IMAGE_FORMAT_NAMES: Record<string, string> = {
@@ -173,7 +164,7 @@ function RecordEntry(props: {
   )
   const findings = (entry.findings ?? [])
     .map((finding) => {
-      const category = FINDING_CATEGORY_LABELS[finding.category]
+      const category = sensitiveDataCategories[finding.category]
       return `${category ? t(category) : finding.category} × ${formatNumber(finding.count, locale)}`
     })
     .join(', ')

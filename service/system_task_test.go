@@ -107,6 +107,43 @@ func TestSystemTaskSchedulerSkipsDisabled(t *testing.T) {
 	assert.Equal(t, int64(0), countSystemTasks(t, handler.taskType))
 }
 
+func TestConversationRetentionSchedulerIgnoresManualCleanup(t *testing.T) {
+	truncate(t)
+	const taskType = model.SystemTaskTypeConversationCleanup
+	withSystemTaskRegistry(t, &stubScheduledHandler{taskType: taskType, enabled: true, interval: time.Hour})
+	now := common.GetTimestamp()
+	automatic, err := model.CreateSystemTask(taskType, model.ConversationCleanup{
+		BeforeTimestamp: now - 30*86400, BodyBeforeTimestamp: now - 7*86400,
+	}, nil)
+	require.NoError(t, err)
+	_, claimed, err := model.ClaimSystemTask(automatic.ID, taskType, "runner", now+60)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, model.FinishSystemTask(automatic.TaskID, "runner", model.SystemTaskStatusSucceeded, nil, ""))
+
+	manual, created, err := EnqueueSystemTask(taskType, model.ConversationCleanup{
+		Scope: model.CleanupSelectedConversations, RecordIDs: []int64{1}, MaxRecordID: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, created)
+	_, claimed, err = model.ClaimSystemTask(manual.ID, taskType, "runner", now+60)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, model.FinishSystemTask(manual.TaskID, "runner", model.SystemTaskStatusSucceeded, nil, ""))
+
+	_, err = model.DeleteSystemTaskHistory(model.SystemTaskFilter{})
+	require.NoError(t, err)
+	runSystemTaskScheduler()
+	active, err := model.GetActiveSystemTask(taskType)
+	require.NoError(t, err)
+	require.Nil(t, active, "clearing task history must not trigger another scan within the hour")
+	require.NoError(t, model.DB.Model(automatic).UpdateColumn("updated_at", now-65*60).Error)
+	runSystemTaskScheduler()
+	active, err = model.GetActiveSystemTask(taskType)
+	require.NoError(t, err)
+	assert.NotNil(t, active, "the manual cleanup must not defer the overdue scan")
+}
+
 func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 	truncate(t)
 

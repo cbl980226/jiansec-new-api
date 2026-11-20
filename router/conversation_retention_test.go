@@ -2,11 +2,13 @@ package router
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -120,6 +123,350 @@ func TestConversationRetentionThroughRelay(t *testing.T) {
 	for _, endpoint := range []string{"/api/conversation-retention/records", detailPath, "/api/conversation-retention/settings"} {
 		assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, endpoint, userToken, "").Code, endpoint)
 	}
+}
+
+func TestConversationAuditThroughRelay(t *testing.T) {
+	h := newRelayHarness(t)
+	api, adminToken, userToken := newConversationAdminAPI(t, h)
+	destination, err := url.Parse(h.upstream.URL)
+	require.NoError(t, err)
+	// The account belongs to vip while its API token routes through default.
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", h.userID).Update("group", "vip").Error)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	const policyURL = "/api/conversation-retention/audit-policy"
+	const userText = "Contact 13800138000 about the ticket. Check 10.24.8.17:8443. Review the password policy at 13:45."
+	const toolText = `Internal report RPT-4217 is ready. Host [2001:db8::27]:8443, password = "ticket-Only42!".`
+	ticket := fmt.Sprintf(`{"model":"%s","messages":[{"role":"user","content":%q},{"role":"assistant","tool_calls":[{"id":"lookup-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"lookup-1","content":%q}]}`, relayTestModel, userText, toolText)
+	const rules = `[{"name":"report-number","pattern":"RPT-[0-9]{4}","category":"custom"}]`
+	initial := conversationAPIRequest(t, api, http.MethodGet, policyURL, adminToken, "")
+	require.Equal(t, http.StatusOK, initial.Code, initial.Body.String())
+	originalPolicy := gjson.GetBytes(initial.Body.Bytes(), "data").Raw
+	require.Equal(t, "off", gjson.Get(originalPolicy, "default_mode").String())
+	t.Cleanup(func() {
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, originalPolicy)
+		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	})
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, policyURL, userToken, "").Code)
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPut, policyURL, userToken, originalPolicy).Code)
+
+	t.Run("dashboard_session_policy_access", func(t *testing.T) {
+		root := model.User{Username: "audit-settings-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "audit-test"}
+		require.NoError(t, model.DB.Create(&root).Error)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := &model.UserAccessToken{Name: "audit options fixture", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+		require.NoError(t, token.SetScopes([]string{"option:read", "option:write"}))
+		require.NoError(t, model.CreateUserAccessToken(root.Id, token, service.AccessTokenMaxPerUser))
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			denied := conversationAPIRequest(t, api, method, policyURL, raw, originalPolicy)
+			assert.Equal(t, http.StatusForbidden, denied.Code)
+			assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED")
+		}
+		const policy = `{"default_mode":"audit","groups":{},"rules":[]}`
+		saved := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
+		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+		const optionURL = "/api/option/"
+		const retentionURL = "/api/conversation-retention/settings"
+		periods, err := common.Marshal(operation_setting.ConversationRetentionSnapshot())
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, conversationAPIRequest(t, api, http.MethodPut, retentionURL, adminToken, string(periods)).Code)
+		t.Cleanup(func() {
+			assert.Equal(t, http.StatusOK, conversationAPIRequest(t, api, http.MethodPut, retentionURL, adminToken, string(periods)).Code)
+		})
+		options := conversationAPIRequest(t, api, http.MethodGet, optionURL, raw, "")
+		require.Equal(t, http.StatusOK, options.Code)
+		require.True(t, gjson.GetBytes(options.Body.Bytes(), "success").Bool())
+		for key, value := range map[string]string{
+			operation_setting.ConversationAuditPolicyOption:          originalPolicy,
+			operation_setting.ConversationRetentionDaysOptionKey:     "1",
+			operation_setting.ConversationBodyRetentionDaysOptionKey: "1",
+		} {
+			option := gjson.GetBytes(options.Body.Bytes(), fmt.Sprintf(`data.#(key==%q)`, key))
+			assert.False(t, option.Exists(), key)
+			body, err := common.Marshal(model.Option{Key: key, Value: value})
+			require.NoError(t, err)
+			write := conversationAPIRequest(t, api, http.MethodPut, optionURL, raw, string(body))
+			assert.Equal(t, http.StatusForbidden, write.Code, key)
+		}
+		retained := conversationAPIRequest(t, api, http.MethodGet, retentionURL, adminToken, "")
+		require.Equal(t, http.StatusOK, retained.Code)
+		assert.JSONEq(t, string(periods), gjson.GetBytes(retained.Body.Bytes(), "data").Raw)
+		saved = conversationAPIRequest(t, api, http.MethodGet, policyURL, adminToken, "")
+		require.Equal(t, http.StatusOK, saved.Code)
+		assert.JSONEq(t, policy, gjson.GetBytes(saved.Body.Bytes(), "data").Raw)
+	})
+
+	for _, tc := range []struct {
+		mode, defaultMode, groups, action string
+	}{
+		{"off", "off", `{}`, ""},
+		{"audit", "audit", `{}`, "observed"},
+		{"replace", "off", `{"vip":"replace"}`, "replaced"},
+		{"block", "block", `{"default":"off"}`, "blocked"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			policy := fmt.Sprintf(`{"default_mode":%q,"groups":%s,"rules":%s}`, tc.defaultMode, tc.groups, rules)
+			response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			if tc.mode == "audit" {
+				invalid := strings.Replace(policy, "RPT-[0-9]{4}", "(unclosed", 1)
+				invalid = strings.Replace(invalid, `"default_mode":"audit"`, `"default_mode":"off"`, 1)
+				rejected := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, invalid)
+				require.Equal(t, http.StatusBadRequest, rejected.Code, rejected.Body.String())
+				current := conversationAPIRequest(t, api, http.MethodGet, policyURL, adminToken, "")
+				require.Equal(t, http.StatusOK, current.Code)
+				assert.JSONEq(t, policy, gjson.GetBytes(current.Body.Bytes(), "data").Raw)
+			}
+			h.upstream.reset()
+			result := h.post(t, "/v1/chat/completions", ticket)
+			upstream := h.upstream.captured()
+			if tc.mode == "block" {
+				require.GreaterOrEqual(t, result.status, 400, result.body)
+				assert.Empty(t, upstream)
+			} else {
+				require.Equal(t, http.StatusOK, result.status, result.body)
+				require.Len(t, upstream, 1)
+				user := gjson.Get(upstream[0].Body, "messages.0.content").String()
+				tool := gjson.Get(upstream[0].Body, "messages.2.content").String()
+				if tc.mode == "replace" {
+					assert.NotContains(t, upstream[0].Body, "13800138000")
+					assert.NotContains(t, upstream[0].Body, "RPT-4217")
+					assert.Equal(t, "Contact [REDACTED] about the ticket. Check [REDACTED]:8443. Review the password policy at 13:45.", user)
+					assert.Equal(t, `Internal report [REDACTED] is ready. Host [[REDACTED]]:8443, password = "[REDACTED]".`, tool)
+				} else {
+					assert.Equal(t, userText, user)
+					assert.Equal(t, toolText, tool)
+				}
+			}
+
+			detail := latestConversationAuditDetail(t, api, adminToken)
+			assert.Equal(t, userText, detail.Get(`input.#(role=="user").text`).String())
+			assert.Equal(t, toolText, detail.Get(`input.#(kind=="tool_result").text`).String())
+			if tc.mode != "block" {
+				assert.Equal(t, "hi", detail.Get(`output.#(role=="assistant").text`).String())
+			}
+			audit := detail.Get("audit")
+			if tc.mode == "off" {
+				assert.Empty(t, audit.Get("findings").Array())
+				// Enabling audit later does not retroactively add evidence to a retained request.
+				changed := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"audit","groups":{},"rules":[]}`)
+				require.Equal(t, http.StatusOK, changed.Code)
+				reopened := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records/"+detail.Get("id").String(), adminToken, "")
+				require.Equal(t, http.StatusOK, reopened.Code)
+				assert.Empty(t, gjson.GetBytes(reopened.Body.Bytes(), "data.audit.findings").Array())
+				return
+			}
+			assert.Equal(t, tc.mode, audit.Get("mode").String())
+			assert.Equal(t, "vip", audit.Get("group").String())
+			findings := audit.Get("findings")
+			require.Len(t, findings.Array(), 5)
+			for _, expected := range []struct{ category, path, value string }{
+				{"phone", "/messages/0/content", "13800138000"},
+				{"ipv4", "/messages/0/content", "10.24.8.17"},
+				{"custom", "/messages/2/content", "RPT-4217"},
+				{"ipv6", "/messages/2/content", "2001:db8::27"},
+				{"password", "/messages/2/content", "ticket-Only42!"},
+			} {
+				finding := findings.Get(fmt.Sprintf(`#(category==%q)`, expected.category))
+				assert.Equal(t, tc.action, finding.Get("action").String(), expected.category)
+				assert.Equal(t, expected.path, finding.Get("path").String(), expected.category)
+				assert.EqualValues(t, 1, finding.Get("count").Int(), expected.category)
+				assert.NotContains(t, audit.Raw, expected.value)
+			}
+			assert.Equal(t, "report-number", findings.Get(`#(category=="custom").rule`).String())
+			attempts := audit.Get("attempts").Array()
+			require.Len(t, attempts, 1)
+			if tc.mode == "block" {
+				assert.Equal(t, "blocked", attempts[0].Get("outcome").String())
+			} else {
+				assert.Equal(t, "sent", attempts[0].Get("outcome").String())
+				assert.Equal(t, destination.Hostname(), attempts[0].Get("destination").String())
+				if tc.mode == "audit" {
+					assert.Equal(t, "matched", attempts[0].Get("content_status").String())
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		mode, channelText, sentText string
+	}{
+		{"audit", "Channel removed the phone.", "Channel removed the phone."},
+		{"replace", "New callback 13900139000.", "New callback [REDACTED]."},
+	} {
+		t.Run(tc.mode+"_after_channel_override", func(t *testing.T) {
+			policy := fmt.Sprintf(`{"default_mode":%q,"groups":{},"rules":[]}`, tc.mode)
+			response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			channel := h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key")
+			override := fmt.Sprintf(`{"messages":[{"role":"user","content":%q}]}`, tc.channelText)
+			channel.ParamOverride = &override
+			h.install(t, channel)
+			h.upstream.reset()
+			inbound := ticket
+			if tc.mode == "replace" {
+				inbound = relayTestBody
+			}
+			result := h.post(t, "/v1/chat/completions", inbound)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			requests := h.upstream.captured()
+			require.Len(t, requests, 1)
+			assert.Equal(t, tc.sentText, gjson.Get(requests[0].Body, "messages.0.content").String())
+			audit := latestConversationAuditDetail(t, api, adminToken).Get("audit")
+			assert.Equal(t, "sent", audit.Get("attempts.0.outcome").String())
+			assert.Equal(t, "clear", audit.Get("attempts.0.content_status").String())
+			if tc.mode == "replace" {
+				assert.Empty(t, audit.Get("findings").Array(), "the client sent a clean message")
+				sentFindings := audit.Get("attempts.0.findings").Array()
+				require.Len(t, sentFindings, 1)
+				assert.Equal(t, "phone", sentFindings[0].Get("category").String())
+				assert.Equal(t, "/messages/0/content", sentFindings[0].Get("path").String())
+				assert.Equal(t, "replaced", sentFindings[0].Get("action").String())
+			}
+		})
+	}
+	t.Run("overlapping_source_matches", func(t *testing.T) {
+		h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+		h.upstream.reset()
+		policy := `{"default_mode":"replace","groups":{},"rules":[{"name":"report-number","pattern":"RPT-[0-9]{11}","category":"custom"},{"name":"literal-marker","pattern":"REDACTED","category":"custom"}]}`
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		body := strings.Replace(relayTestBody, "hello there", "Review RPT-13800138000 today.", 1)
+		result := h.post(t, "/v1/chat/completions", body)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Equal(t, "Review [REDACTED] today.", gjson.Get(requests[0].Body, "messages.0.content").String())
+		audit := latestConversationAuditDetail(t, api, adminToken).Get("audit")
+		findings := audit.Get("findings")
+		require.Len(t, findings.Array(), 2)
+		assert.Equal(t, "replaced", findings.Get(`#(category=="phone").action`).String())
+		assert.Equal(t, "replaced", findings.Get(`#(rule=="report-number").action`).String())
+		assert.NotContains(t, audit.Raw, "literal-marker", "generated replacement text is not a source or egress hit")
+	})
+	t.Run("local_validation_rejects_before_sending", func(t *testing.T) {
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"audit","groups":{},"rules":[]}`)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		h.upstream.reset()
+		body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"Contact test@example.invalid"}],"web_search_options":{"search_context_size":"invalid"}}`, relayTestModel)
+		result := h.post(t, "/v1/chat/completions", body)
+		require.Equal(t, http.StatusBadRequest, result.status, result.body)
+		require.Contains(t, result.body, "invalid search_context_size")
+		require.Empty(t, h.upstream.captured())
+		audit := latestConversationAuditDetail(t, api, adminToken).Get("audit")
+		assert.Equal(t, "observed", audit.Get(`findings.#(category=="email").action`).String())
+		attempts := audit.Get("attempts").Array()
+		require.Len(t, attempts, 1)
+		assert.Equal(t, "not_sent", attempts[0].Get("outcome").String())
+	})
+	t.Run("unobserved_attempt_before_non_chat_retry", func(t *testing.T) {
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"audit","groups":{},"rules":[]}`)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		previousRetries := common.RetryTimes
+		common.RetryTimes = 1
+		t.Cleanup(func() { common.RetryTimes = previousRetries })
+		// The AWS SDK rejects the malformed fixture credential before making a network call.
+		primary := h.newChannel(constant.ChannelTypeAws, "invalid-sdk-credential")
+		priority := int64(10)
+		primary.Priority = &priority
+		h.install(t, primary)
+		backup := h.newChannel(constant.ChannelTypeAnthropic, "upstream-test-key")
+		require.NoError(t, backup.Insert())
+		model.InitChannelCache()
+		h.upstream.reset()
+		h.upstream.respond = respondWith(http.StatusOK, "application/json", `{"id":"msg-test","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":1}}`)
+		result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "Call 13800138000.", 1))
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Contains(t, requests[0].URL, "/v1/messages")
+		assert.Contains(t, requests[0].Body, "13800138000")
+		attempts := latestConversationAuditDetail(t, api, adminToken).Get("audit.attempts").Array()
+		require.Len(t, attempts, 2)
+		assert.Equal(t, "unknown", attempts[0].Get("outcome").String())
+		assert.Equal(t, "unchecked", attempts[0].Get("content_status").String())
+		assert.Equal(t, "sent", attempts[1].Get("outcome").String())
+		assert.Equal(t, "unchecked", attempts[1].Get("content_status").String())
+	})
+}
+
+func latestConversationAuditDetail(t *testing.T, api http.Handler, adminToken string) gjson.Result {
+	t.Helper()
+	const records = "/api/conversation-retention/records"
+	response := conversationAPIRequest(t, api, http.MethodGet, records, adminToken, "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	items := gjson.GetBytes(response.Body.Bytes(), "data.items").Array()
+	require.NotEmpty(t, items)
+	response = conversationAPIRequest(t, api, http.MethodGet, records+"/"+items[0].Get("id").String(), adminToken, "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	return gjson.GetBytes(response.Body.Bytes(), "data")
+}
+
+func TestConversationAuditSensitiveDataCategories(t *testing.T) {
+	h := newRelayHarness(t)
+	api, adminToken, _ := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	const policyURL = "/api/conversation-retention/audit-policy"
+	initial := conversationAPIRequest(t, api, http.MethodGet, policyURL, adminToken, "")
+	require.Equal(t, http.StatusOK, initial.Code, initial.Body.String())
+	policy := gjson.GetBytes(initial.Body.Bytes(), "data").Raw
+	t.Cleanup(func() {
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
+		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	})
+	response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"replace","groups":{},"rules":[{"name":"service-token","pattern":"SVC-[A-F0-9]{8}","category":"api_key"},{"name":"report-number","pattern":"RPT-[0-9]{4}","category":"custom"}]}`)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+	// Only the synthetic value should change. Its label, delimiters and neighbouring text stay intact.
+	pairs := []struct {
+		category, input, sensitive string
+	}{
+		{"phone", "13800138000 alongside ORD-830012", "13800138000"},
+		{"email", "case@example.test alongside case-user", "case@example.test"},
+		{"id_card", "11010519491231002X alongside INV-110105194912310020", "11010519491231002X"},
+		{"bank_card", "4111111111111111 alongside TX-4111111111111112", "4111111111111111"},
+		{"api_key", "sk-proj-abc123DEF456ghi789JKL0 alongside release-v2.13.4", "sk-proj-abc123DEF456ghi789JKL0"},
+		{"api_key", "SVC-ABCD1234 alongside SVC-public", "SVC-ABCD1234"},
+		{"custom", "RPT-4217 alongside TICKET-4217", "RPT-4217"},
+		{"password", "服务器密码：演示@42!；请核对配置。", "演示@42!"},
+		{"password", "服务器密码：“演示 口令@42!”；请核对配置。", "演示 口令@42!"},
+		{"password", `{"password": "demo pass! 42", "port": 8443}`, "demo pass! 42"},
+		{"password", `{"password":null,"pwd":"合成密码"}`, "合成密码"},
+		{"password", `'password': PlainExample!`, "PlainExample!"},
+		{"password", "pwd=demo@42!#v2&port=8443", "demo@42!#v2"},
+		{"ipv6", "prefix 2001:db8:8::/64", "2001:db8:8::"},
+		{"ipv6", "mapped [::ffff:10.24.8.17]:443", "::ffff:10.24.8.17"},
+		{"ipv4", "direct 10.24.8.17:443", "10.24.8.17"},
+		{"", `password=[REDACTED] and {"password":"[REDACTED]"} at 09:12:16, invalid address 2001:db8::1::2`, ""},
+	}
+	messages := make([]map[string]string, 0, len(pairs))
+	for _, pair := range pairs {
+		messages = append(messages, map[string]string{"role": "user", "content": pair.input})
+	}
+	body, err := common.Marshal(map[string]any{"model": relayTestModel, "messages": messages})
+	require.NoError(t, err)
+	result := h.post(t, "/v1/chat/completions", string(body))
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	upstream := h.upstream.captured()
+	require.Len(t, upstream, 1)
+	sent := gjson.Get(upstream[0].Body, "messages").Array()
+	require.Len(t, sent, len(pairs))
+	findings := latestConversationAuditDetail(t, api, adminToken).Get("audit.findings")
+	expectedFindings := 0
+	for i, pair := range pairs {
+		path := fmt.Sprintf("/messages/%d/content", i)
+		finding := findings.Get(fmt.Sprintf(`#(path==%q)`, path))
+		if pair.sensitive == "" {
+			assert.Equal(t, pair.input, sent[i].Get("content").String())
+			assert.False(t, finding.Exists(), path)
+			continue
+		}
+		expectedFindings++
+		assert.Equal(t, strings.Replace(pair.input, pair.sensitive, "[REDACTED]", 1), sent[i].Get("content").String())
+		assert.Equal(t, pair.category, finding.Get("category").String(), path)
+		assert.EqualValues(t, 1, finding.Get("count").Int(), path)
+	}
+	assert.Len(t, findings.Array(), expectedFindings)
 }
 
 func TestConversationRetentionBudgetsPreserveRelay(t *testing.T) {
@@ -286,7 +633,8 @@ func TestConversationRetentionAdminManagement(t *testing.T) {
 	t.Cleanup(func() { *operation_setting.GetConversationRetentionSetting() = previous })
 	response := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/settings", adminToken, "")
 	require.Equal(t, http.StatusOK, response.Code)
-	assert.Contains(t, response.Body.String(), `"retention_days":90`)
+	assert.Contains(t, response.Body.String(), `"retention_days":30`)
+	assert.Contains(t, response.Body.String(), `"body_retention_days":7`)
 	for _, days := range []int{0, -1, 3651} {
 		response = conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/settings", adminToken, fmt.Sprintf(`{"retention_days":%d}`, days))
 		assert.Equal(t, http.StatusBadRequest, response.Code)
@@ -295,6 +643,7 @@ func TestConversationRetentionAdminManagement(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	response = conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/settings", adminToken, "")
 	assert.Contains(t, response.Body.String(), `"retention_days":30`)
+	assert.Contains(t, response.Body.String(), `"body_retention_days":30`)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/settings", userToken, `{"retention_days":1}`).Code)
 	controller.RegisterScheduledSystemTasks()
 	cutoff := time.Now().Unix() - 3600
@@ -315,6 +664,70 @@ func TestConversationRetentionAdminManagement(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/cleanup/"+other.TaskID, adminToken, "").Code)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPost, "/api/conversation-retention/cleanup", userToken, fmt.Sprintf(`{"before_timestamp":%d}`, cutoff)).Code)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/cleanup/"+queued.Data.TaskID, userToken, "").Code)
+}
+
+func TestConversationManualCleanupScopes(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, user := newConversationAdminAPI(t, h)
+	const endpoint = "/api/conversation-retention/cleanup"
+	for _, body := range []string{`{}`, `{"scope":"other"}`, `{"scope":"selected","record_ids":[]}`, `{"scope":"selected","record_ids":[-1]}`, `{"scope":"all","before_timestamp":1}`, `{"scope":"before","before_timestamp":1,"record_ids":[1]}`} {
+		r := conversationAPIRequest(t, api, http.MethodPost, endpoint, admin, body)
+		assert.Equal(t, http.StatusBadRequest, r.Code, body)
+	}
+	row := model.ConversationRecord{UserID: h.userID, RequestID: "selected", SessionID: "retry-session"}
+	require.NoError(t, model.CreateConversationRecord(&row, types.ConversationContent{}))
+	selected := fmt.Sprintf(`{"scope":"selected","record_ids":[%d]}`, row.ID)
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPost, endpoint, user, selected).Code)
+	queued := conversationAPIRequest(t, api, http.MethodPost, endpoint, admin, selected)
+	require.Equal(t, http.StatusOK, queued.Code, queued.Body.String())
+	taskID := gjson.GetBytes(queued.Body.Bytes(), "data.task_id").String()
+	require.NotEmpty(t, taskID)
+	later := model.ConversationRecord{UserID: row.UserID, RequestID: "after-submit", SessionID: row.SessionID}
+	require.NoError(t, model.CreateConversationRecord(&later, types.ConversationContent{}))
+	retry := conversationAPIRequest(t, api, http.MethodPost, endpoint, admin, selected)
+	require.Equal(t, http.StatusOK, retry.Code, retry.Body.String())
+	assert.Equal(t, taskID, gjson.GetBytes(retry.Body.Bytes(), "data.task_id").String())
+	conflict := conversationAPIRequest(t, api, http.MethodPost, endpoint, admin, `{"scope":"all"}`)
+	assert.Equal(t, http.StatusConflict, conflict.Code)
+	status := conversationAPIRequest(t, api, http.MethodGet, endpoint+"/"+taskID, admin, "")
+	assert.Equal(t, model.SystemTaskStatusPending, model.SystemTaskStatus(gjson.GetBytes(status.Body.Bytes(), "data.status").String()))
+	assert.Equal(t, row.ID, gjson.GetBytes(status.Body.Bytes(), "data.payload.max_record_id").Int())
+}
+
+func TestConversationAuditSettingsCommitPolicyAndRetentionTogether(t *testing.T) {
+	h := newRelayHarness(t)
+	api, adminToken, userToken := newConversationAdminAPI(t, h)
+	previousRetention := *operation_setting.GetConversationRetentionSetting()
+	previousAudit, err := common.Marshal(operation_setting.GetConversationAuditPolicy())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		*operation_setting.GetConversationRetentionSetting() = previousRetention
+		require.NoError(t, operation_setting.LoadConversationAuditPolicy(string(previousAudit)))
+	})
+	const path = "/api/conversation-retention/audit-settings"
+	const valid = `{"policy":{"default_mode":"off","groups":{},"rules":[]},"retention":{"retention_days":40,"body_retention_days":8}}`
+	response := conversationAPIRequest(t, api, http.MethodPut, path, adminToken, valid)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &envelope))
+	assert.JSONEq(t, valid, string(envelope.Data))
+	for _, invalid := range []string{
+		strings.Replace(valid, `"body_retention_days":8`, `"body_retention_days":41`, 1),
+		strings.Replace(valid, `"body_retention_days":8`, `"body_retention_days":0`, 1),
+		strings.Replace(valid, `"default_mode":"off"`, `"default_mode":"bad"`, 1),
+		`{"policy":{"default_mode":"audit"}}`,
+	} {
+		response = conversationAPIRequest(t, api, http.MethodPut, path, adminToken, invalid)
+		require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	}
+	response = conversationAPIRequest(t, api, http.MethodGet, path, adminToken, "")
+	require.Equal(t, http.StatusOK, response.Code)
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &envelope))
+	assert.JSONEq(t, valid, string(envelope.Data))
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, path, userToken, "").Code)
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPut, path, userToken, valid).Code)
 }
 
 func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {

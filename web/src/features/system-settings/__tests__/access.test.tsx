@@ -25,13 +25,13 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { RetentionSettings } from '@/features/conversation-retention/components/retention-settings'
 import { useSidebarView } from '@/hooks/use-sidebar-view'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
+import { Route as LegacyRetentionRoute } from '@/routes/_authenticated/system-settings/conversation-retention'
 import { Route as SettingsRoute } from '@/routes/_authenticated/system-settings/route'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -67,15 +67,9 @@ function Navigation() {
 
 async function showSettings(path: string, role: number) {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role })
-  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
-    data: {
-      success: true,
-      data:
-        url === '/api/conversation-retention/settings'
-          ? { retention_days: 90 }
-          : [],
-    },
-  }))
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValue({ data: { success: true, data: [] } })
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['status'], { SidebarModulesAdmin: '' })
   const root = createRootRoute()
@@ -93,7 +87,13 @@ async function showSettings(path: string, role: number) {
   const retention = createRoute({
     getParentRoute: () => settings,
     path: 'conversation-retention',
-    component: RetentionSettings,
+    beforeLoad: (context) =>
+      LegacyRetentionRoute.options.beforeLoad?.({
+        ...context,
+        routeId: '/_authenticated/system-settings/conversation-retention/',
+        context: { queryClient: client },
+      }),
+    component: () => <h1>Legacy settings page</h1>,
   })
   const site = createRoute({
     getParentRoute: () => settings,
@@ -108,6 +108,11 @@ async function showSettings(path: string, role: number) {
   const router = createRouter({
     routeTree: root.addChildren([
       settings.addChildren([retention, site]),
+      createRoute({
+        getParentRoute: () => root,
+        path: '/conversation-retention',
+        component: () => <h1>Conversation audit</h1>,
+      }),
       forbidden,
     ]),
     history: createMemoryHistory({ initialEntries: [path] }),
@@ -121,44 +126,29 @@ async function showSettings(path: string, role: number) {
   return { get, router }
 }
 
-it('lets administrators open retention settings without loading root options or displaying root navigation', async () => {
-  const { get } = await showSettings(
-    '/system-settings/conversation-retention',
-    ROLE.ADMIN
-  )
-  expect(
-    await screen.findByRole('spinbutton', { name: 'Retention days' })
-  ).toHaveValue(90)
-  expect(
-    screen.getByRole('navigation', { name: 'Settings navigation' })
-  ).toHaveTextContent('Conversation retention')
-  expect(
-    screen.getByRole('navigation', { name: 'Settings navigation' })
-  ).not.toHaveTextContent('Site & Branding')
-  expect(
-    screen.getByRole('navigation', { name: 'Settings navigation' })
-  ).not.toHaveTextContent('Log Maintenance')
-  expect(get).not.toHaveBeenCalledWith('/api/option/')
-  expect(
-    get.mock.calls.every(([url]) => !String(url).startsWith('/api/option'))
-  ).toBe(true)
-})
+it.each([ROLE.ADMIN, ROLE.SUPER_ADMIN])(
+  'redirects an administrator’s old retention bookmark to the audit retention tab (role %s)',
+  async (role) => {
+    const { get, router } = await showSettings(
+      '/system-settings/conversation-retention',
+      role
+    )
+    expect(
+      await screen.findByRole('heading', { name: 'Conversation audit' })
+    ).toBeVisible()
+    expect(router.state.location.search).toMatchObject({
+      settings: 'retention',
+    })
+    expect(get).not.toHaveBeenCalled()
+  }
+)
 
-it('denies root settings when an administrator navigates away from retention settings', async () => {
-  const { router } = await showSettings(
-    '/system-settings/conversation-retention',
-    ROLE.ADMIN
-  )
-  expect(
-    await screen.findByRole('spinbutton', { name: 'Retention days' })
-  ).toHaveValue(90)
-  await act(() => router.navigate({ to: '/system-settings/site' }))
+it('keeps system settings restricted to super administrators', async () => {
+  const { get } = await showSettings('/system-settings/site', ROLE.ADMIN)
   expect(
     await screen.findByRole('heading', { name: 'Forbidden' })
   ).toBeVisible()
-  expect(
-    screen.queryByRole('heading', { name: 'Root settings' })
-  ).not.toBeInTheDocument()
+  expect(get).not.toHaveBeenCalled()
 })
 
 it('denies ordinary users direct access to retention settings without sending settings requests', async () => {
@@ -185,5 +175,5 @@ it('preserves root settings access and navigation for super administrators', asy
   ).toHaveTextContent('Log Maintenance')
   expect(
     screen.getByRole('navigation', { name: 'Settings navigation' })
-  ).toHaveTextContent('Conversation retention')
+  ).not.toHaveTextContent('Conversation retention')
 })

@@ -46,6 +46,11 @@ func planOf(c *gin.Context) *Plan {
 // the request, it starts capturing the response for Report; Reply starts it
 // for those a channel attempt brings.
 func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	if format == types.RelayFormatOpenAI && (c.Request.URL.Path == "/v1/chat/completions" || c.Request.URL.Path == "/pg/chat/completions") {
+		if apiErr := inspectConversation(c); apiErr != nil {
+			return nil, nil, apiErr
+		}
+	}
 	plan := NewPlan()
 	if plan == nil {
 		return nil, nil, nil

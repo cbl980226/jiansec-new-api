@@ -29,10 +29,11 @@ import {
 } from '@/lib/server-error-message'
 
 import type {
+  AuditSettings,
+  ConversationCleanupScope,
   ConversationDetail,
   ConversationFilters,
   ConversationPage,
-  RetentionSettings,
 } from './types'
 
 const base = '/api/conversation-retention'
@@ -56,7 +57,19 @@ export const getSessionRecords = (key: string, page: number) =>
     `/sessions/${encodeURIComponent(key)}/records`,
     { p: page, page_size: 20 }
   )
-export const getRetentionSettings = () => read<RetentionSettings>('/settings')
+export const getAuditSettings = () => read<AuditSettings>('/audit-settings')
+
+export async function saveAuditSettings(
+  values: AuditSettings
+): Promise<AuditSettings> {
+  const response = await api.put<ApiResponse<AuditSettings>>(
+    `${base}/audit-settings`,
+    values
+  )
+  const body = requireServerSuccess(response.data)
+  if (!body.data) throw createServerError(body)
+  return body.data
+}
 export const getCleanupTask = (id: string) =>
   read<
     SystemTask<
@@ -66,19 +79,12 @@ export const getCleanupTask = (id: string) =>
     >
   >(`/cleanup/${encodeURIComponent(id)}`)
 
-export async function saveRetentionSettings(
-  values: RetentionSettings
-): Promise<void> {
-  requireServerSuccess((await api.put(`${base}/settings`, values)).data)
-}
-
-export async function startCleanup(beforeTimestamp: number): Promise<string> {
+export async function startCleanup(
+  scope: ConversationCleanupScope
+): Promise<string> {
   const response = requireServerSuccess(
-    (
-      await api.post<ApiResponse<{ task_id: string }>>(`${base}/cleanup`, {
-        before_timestamp: beforeTimestamp,
-      })
-    ).data
+    (await api.post<ApiResponse<{ task_id: string }>>(`${base}/cleanup`, scope))
+      .data
   )
   if (!response.data?.task_id) throw createServerError(response)
   return response.data.task_id

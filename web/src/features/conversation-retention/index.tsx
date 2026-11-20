@@ -18,14 +18,17 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
 
-import { SectionPageLayout } from '@/components/layout'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { AuditSettingsDialog } from './components/audit-policy-settings'
 import { RecordList } from './components/record-list'
 
-export function ConversationRetention() {
+export function ConversationRetention(props: {
+  openRetentionSettings?: boolean
+  onRetentionSettingsClose?: () => void
+}) {
   const { t } = useTranslation()
   const role = useAuthStore((state) => state.auth.user?.role ?? 0)
   if (role < ROLE.ADMIN) {
@@ -37,14 +40,5 @@ export function ConversationRetention() {
       </Alert>
     )
   }
-  return (
-    <SectionPageLayout>
-      <SectionPageLayout.Title>
-        {t('Conversation audit')}
-      </SectionPageLayout.Title>
-      <SectionPageLayout.Content>
-        <RecordList />
-      </SectionPageLayout.Content>
-    </SectionPageLayout>
-  )
+  return <RecordList auditSettings={<AuditSettingsDialog {...props} />} />
 }

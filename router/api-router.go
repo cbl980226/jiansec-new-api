@@ -348,6 +348,10 @@ func SetApiRouter(router *gin.Engine) {
 			conversationRoute.GET("/sessions/:key/records", controller.ListConversationSession)
 			conversationRoute.GET("/settings", controller.GetConversationRetentionSettings)
 			conversationRoute.PUT("/settings", controller.UpdateConversationRetentionSettings)
+			conversationRoute.GET("/audit-settings", controller.GetConversationAuditSettings)
+			conversationRoute.PUT("/audit-settings", controller.UpdateConversationAuditSettings)
+			conversationRoute.GET("/audit-policy", controller.GetConversationAuditPolicy)
+			conversationRoute.PUT("/audit-policy", controller.UpdateConversationAuditPolicy)
 			conversationRoute.POST("/cleanup", controller.CreateConversationCleanup)
 			conversationRoute.GET("/cleanup/:id", controller.GetConversationCleanup)
 		}

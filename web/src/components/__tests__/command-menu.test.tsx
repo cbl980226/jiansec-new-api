@@ -41,9 +41,13 @@ const adminEntries = [
   'Models',
   'Users',
   'Redemption Codes',
+]
+const superAdminEntries = [
+  'System Info',
+  'Plugins',
+  'Request processing',
   'System Settings',
 ]
-const superAdminEntries = ['System Info', 'Plugins', 'Request processing']
 
 // jsdom lacks the Web Animations API the menu's scroll area waits on.
 const getAnimationsDescriptor = Object.getOwnPropertyDescriptor(

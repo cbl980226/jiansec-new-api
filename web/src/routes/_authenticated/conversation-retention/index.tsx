@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
+import { z } from 'zod'
 
 import { ConversationRetention } from '@/features/conversation-retention'
 import { ROLE } from '@/lib/roles'
@@ -24,11 +25,27 @@ import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/conversation-retention/')(
   {
+    validateSearch: z.object({
+      settings: z.literal('retention').optional().catch(undefined),
+    }),
     beforeLoad: () => {
       if ((useAuthStore.getState().auth.user?.role ?? 0) < ROLE.ADMIN) {
         throw redirect({ to: '/403' })
       }
     },
-    component: ConversationRetention,
+    component: ConversationAuditPage,
   }
 )
+
+function ConversationAuditPage() {
+  const { settings } = Route.useSearch()
+  const navigate = Route.useNavigate()
+  return (
+    <ConversationRetention
+      openRetentionSettings={settings === 'retention'}
+      onRetentionSettingsClose={() =>
+        void navigate({ search: {}, replace: true })
+      }
+    />
+  )
+}

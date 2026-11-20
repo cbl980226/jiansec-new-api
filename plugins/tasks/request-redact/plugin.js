@@ -1,16 +1,15 @@
-const CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "ipv4"];
-// IPv4 is off by default: version numbers and sample addresses look the same.
-const DEFAULT_CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key"];
+const CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "password", "ipv4"];
+const DEFAULT_CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "password"];
 
 export const meta = {
   apiVersion: 1,
   key: "request-redact",
   name: { en: "Request redaction", zh: "请求脱敏" },
   description: {
-    en: "Replaces personal information and keys in request text before it is sent",
-    zh: "发送前替换请求文本中的个人信息和密钥",
+    en: "Masks personal information, API keys and passwords before sending requests",
+    zh: "发送前遮盖请求文本中的个人信息、API 密钥和密码",
   },
-  version: "1.0.0",
+  version: "1.1.0",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -32,6 +31,7 @@ export const meta = {
             { en: "ID card numbers", zh: "身份证号" },
             { en: "Bank card numbers", zh: "银行卡号" },
             { en: "API keys and tokens", zh: "API 密钥和令牌" },
+            { en: "Passwords", zh: "密码" },
             { en: "IPv4 addresses", zh: "IPv4 地址" },
           ],
         },
@@ -136,6 +136,18 @@ export const meta = {
       },
       reply: "张伟你好（zhang.wei@example.cn），下午五点后可以拨打 13812345678 联系我。",
     },
+    {
+      name: { en: "Account and password", zh: "账号密码" },
+      lang: "en",
+      format: "openai",
+      body: { model: "gpt-4o-mini", messages: [{ role: "user", content: "Test account/password: demo_user / example-only-42" }] },
+    },
+    {
+      name: { en: "Account and password", zh: "账号密码" },
+      lang: "zh",
+      format: "openai",
+      body: { model: "gpt-4o-mini", messages: [{ role: "user", content: "测试账号密码 demo_user / example-only-42" }] },
+    },
   ],
 };
 
@@ -185,6 +197,7 @@ function isRoutableAddress(value) {
 // email such as 13812345678@qq.com is replaced whole before the phone rule
 // runs.
 const BUILT_IN_RULES = {
+  password: { matches: labeledPasswords },
   api_key: {
     regex:
       /\b(?:sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[opsur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|xox[abposr]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])|\b([Bb]earer[ \t]+)[A-Za-z0-9._~+/-]{20,}=*/g,
@@ -214,7 +227,7 @@ const BUILT_IN_RULES = {
     valid: isRoutableAddress,
   },
 };
-const BUILT_IN_ORDER = ["api_key", "email", "id_card", "bank_card", "phone", "ipv4"];
+const BUILT_IN_ORDER = ["password", "api_key", "email", "id_card", "bank_card", "phone", "ipv4"];
 
 const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
 const MEDIA_PLACEHOLDER = /^\[media:\d+\]$/;
@@ -338,6 +351,7 @@ function activeRules(config) {
       id: category,
       category: category,
       regex: builtIn.regex,
+      matches: builtIn.matches,
       valid: builtIn.valid,
       keepPrefix: builtIn.keepPrefix === true,
       replacement: defaultReplacement,
@@ -358,7 +372,7 @@ function activeRules(config) {
     let regex;
     try {
       regex = new RegExp(source, flags);
-    } catch (error) {
+    } catch {
       throw new Error('Rule "' + id + '" has an invalid regular expression');
     }
     rules.push({
@@ -373,20 +387,164 @@ function activeRules(config) {
   return rules;
 }
 
+function* ruleMatches(text, rule) {
+  const candidates = rule.matches ? rule.matches(text, rule.replacement) : text.matchAll(rule.regex);
+  for (const match of candidates) {
+    if (match[0] && (!rule.valid || rule.valid(match[0]))) yield match;
+  }
+}
+
 function applyRule(text, rule) {
   let count = 0;
-  const result = text.replace(rule.regex, function (match, prefix) {
-    if (match === "" || (rule.valid && !rule.valid(match))) return match;
+  let cursor = 0;
+  const parts = [];
+  for (const match of ruleMatches(text, rule)) {
+    const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
+    parts.push(text.slice(cursor, start), rule.replacement);
+    cursor = match.index + match[0].length;
     count++;
-    return (rule.keepPrefix && prefix ? prefix : "") + rule.replacement;
-  });
-  return { text: result, count: count };
+  }
+  if (!count) return { text: text, count: 0 };
+  parts.push(text.slice(cursor));
+  return { text: parts.join(""), count: count };
 }
 
 // Runs when an instance is saved, so a rule that cannot compile is refused
 // there instead of failing every request.
 export function validateConfig(config) {
   activeRules(config || {});
+}
+
+const AUDIT_MASK = "[REDACTED]";
+const AUDIT_CATEGORIES = [...DEFAULT_CATEGORIES, "ipv4"];
+
+// Scan the value separately so the label, separator and quotes stay in the
+// message. A quoted YAML key may still introduce an unquoted string.
+function* labeledPasswords(text, replacement) {
+  // A labelled account/password pair puts the secret after the slash.
+  // The account and slash are part of the label and remain in the message.
+  const label =
+    /(?:[账帐賬帳][号號][ \t]*[/／]?[ \t]*密[码碼]|\b(?:username|account)[ \t]*\/[ \t]*password\b)(?:[ \t]*(?:[:=：]|(是)(?!否))[ \t]*|[ \t]+)([^\s/／:：=，。；]+)[ \t]*[/／][ \t]*|(?:\b(?:[a-z][a-z0-9]*_)*(?:password|passwd|pwd)\b|密[码碼])(["'”’]?)[ \t]*[:=：][ \t]*/gi;
+  const fieldOption = /^(?:必填|[选選]填|可[选選])[?？]?$/;
+  const nonString = /[[{]|(?:null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}\]]|\s*$)/y;
+  const value = /"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|“[^”\r\n]*”|‘[^’\r\n]*’|(?!["'“‘])(?:(?![&;,](?:\s|$|[\w.-]+=))[^\s，。；])+/y;
+  const valueEnd = /$|[\s，。；]|[&;,](?:\s|$|[\w.-]+=)/y;
+  let field;
+  while ((field = label.exec(text)) !== null) {
+    const [, copula, account, keyQuote] = field;
+    // A custom marker can contain spaces even where the original password was unquoted.
+    if (replacement && text.startsWith(replacement, label.lastIndex)) {
+      const end = label.lastIndex + replacement.length;
+      valueEnd.lastIndex = end;
+      if (valueEnd.test(text)) {
+        label.lastIndex = end;
+        continue;
+      }
+    }
+    nonString.lastIndex = label.lastIndex;
+    if (keyQuote && nonString.test(text)) continue;
+    value.lastIndex = label.lastIndex;
+    const match = value.exec(text);
+    if (!match) continue;
+    label.lastIndex = value.lastIndex;
+    // “账号密码是必填/选填？” describes the fields themselves.
+    if (copula && fieldOption.test(account) && fieldOption.test(match[0])) continue;
+    if ("\"'“‘".includes(match[0][0])) {
+      match.index++;
+      match[0] = match[0].slice(1, -1);
+    }
+    if (match[0] && match[0] !== AUDIT_MASK && match[0] !== replacement) yield match;
+  }
+}
+
+// Merge overlapping sensitive ranges in the original text. A recognised
+// Bearer prefix stays readable even if another rule matches the whole header.
+function maskConversationRanges(text, boundaries) {
+  boundaries.sort((a, b) => a.offset - b.offset);
+  const parts = [];
+  let cursor = 0;
+  let sensitive = 0;
+  let prefixes = 0;
+  let masked = false;
+  for (const boundary of boundaries) {
+    if (boundary.offset > cursor) {
+      const hide = sensitive > 0 && prefixes === 0;
+      if (hide && !masked) parts.push(AUDIT_MASK);
+      if (!hide) parts.push(text.slice(cursor, boundary.offset));
+      cursor = boundary.offset;
+      masked = hide;
+    }
+    sensitive += boundary.sensitive;
+    prefixes += boundary.prefixes;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
+}
+
+// Used directly by the gateway with the embedded detector. Check every rule
+// against the original field, then apply the union of all matching ranges.
+export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6) {
+  const rules = activeRules({ categories: AUDIT_CATEGORIES, rules: enterpriseRules });
+  rules.unshift({
+    id: "ipv6",
+    category: "ipv6",
+    regex: /(?<![a-z0-9_])(?:[\da-f]{1,4}:|::)[\da-f:.]*[\da-f:](?![a-z0-9_])/gi,
+    valid: isServerIPv6,
+  });
+  const categories = new Map(enterpriseRules.map((rule) => [rule.id, rule.category]));
+  const findings = [];
+  const changes = [];
+  let omitted = 0;
+  const fields = [];
+  if (isObject(body) && Array.isArray(body.messages)) {
+    for (let i = 0; i < body.messages.length; i++) {
+      const message = body.messages[i];
+      if (!isObject(message)) continue;
+      const start = fields.length;
+      collectContent(fields, "/messages/" + i + "/content", message.content);
+      if (["user", "tool", "function", "assistant", "system", "developer"].includes(message.role)) {
+        for (let j = start; j < fields.length; j++) fields[j].role = message.role;
+      }
+    }
+  }
+  for (const field of fields) {
+    const text = field.text;
+    const boundaries = [];
+    const embeddedIPv4Ends = new Set();
+    for (const rule of rules) {
+      let count = 0;
+      for (const match of ruleMatches(text, rule)) {
+        const start = match.index;
+        const end = start + match[0].length;
+        // The dotted tail of a validated IPv6 address belongs to that address.
+        if (rule.category === "ipv6" && match[0].includes(".")) embeddedIPv4Ends.add(end);
+        if (rule.category === "ipv4" && embeddedIPv4Ends.has(end)) continue;
+        // Outbound inspection can see our own marker. A rule still matches
+        // adjacent genuine text, including the same word outside a marker.
+        if (
+          checkMaskedText &&
+          end - start <= AUDIT_MASK.length &&
+          text.slice(Math.max(0, end - AUDIT_MASK.length), start + AUDIT_MASK.length).includes(AUDIT_MASK)
+        ) {
+          continue;
+        }
+        count++;
+        if (!replace) continue;
+        const prefix = rule.keepPrefix && match[1] ? match[1].length : 0;
+        boundaries.push({ offset: start, sensitive: 1, prefixes: prefix ? 1 : 0 });
+        if (prefix) boundaries.push({ offset: start + prefix, sensitive: 0, prefixes: -1 });
+        boundaries.push({ offset: end, sensitive: -1, prefixes: 0 });
+      }
+      if (!count) continue;
+      const category = rule.category === "custom" ? categories.get(rule.id) : rule.category;
+      // Bound the retained evidence to the same 64 findings as the request
+      // plugin API. Continue checking and replacing every subsequent match.
+      if (findings.length < 64) findings.push({ category: category, rule: rule.id, path: field.path, role: field.role || "", count: count });
+      else omitted++;
+    }
+    if (boundaries.length) changes.push({ path: field.path, text: maskConversationRanges(text, boundaries) });
+  }
+  return { findings: findings, changes: changes, omitted: omitted };
 }
 
 // redact applies every rule to text and returns the new text and the id of
@@ -539,8 +697,7 @@ export function reply(ctx, res) {
   const mask = [];
   for (const output of res.outputs) {
     for (const rule of rules) {
-      for (const match of output.text.matchAll(rule.regex)) {
-        if (match[0] === "" || (rule.valid && !rule.valid(match[0]))) continue;
+      for (const match of ruleMatches(output.text, rule)) {
         const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
         mask.push({ index: output.index, start: start, end: match.index + match[0].length, category: rule.category });
       }

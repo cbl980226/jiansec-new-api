@@ -35,6 +35,7 @@ import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
 
 import type { ConversationDetail } from '../types'
+import { AuditEvidence } from './audit-evidence'
 import { RetainedPart } from './retained-part'
 
 export function RecordContent(props: {
@@ -184,6 +185,7 @@ export function RecordContent(props: {
           </DetailSection>
         </CollapsibleContent>
       </Collapsible>
+      {props.record.audit && <AuditEvidence audit={props.record.audit} />}
       {props.record.capture_error && (
         <Alert variant='destructive'>
           <AlertDescription>
@@ -191,64 +193,72 @@ export function RecordContent(props: {
           </AlertDescription>
         </Alert>
       )}
-      <section className='space-y-3' aria-label={t('Input')}>
-        {repeatedCount > 0 && (
-          <>
-            <Button
-              variant='outline'
-              size='sm'
-              aria-controls={historyId}
-              aria-expanded={showHistory}
-              onClick={() => setShowHistory(!showHistory)}
-            >
-              {showHistory
-                ? t('Hide repeated history')
-                : t('Show repeated history')}
-            </Button>
-            <div id={historyId} hidden={!showHistory} className='space-y-3'>
-              {showHistory &&
-                inputParts
-                  .slice(0, repeatedCount)
-                  .map((item) => (
-                    <RetainedPart
-                      key={item.key}
-                      part={item.part}
-                      record={props.record}
-                      direction='input'
-                    />
-                  ))}
-            </div>
-          </>
-        )}
-        {inputParts.slice(repeatedCount).map((item) => (
-          <RetainedPart
-            key={item.key}
-            part={item.part}
-            record={props.record}
-            direction='input'
-          />
-        ))}
-        {props.record.input.length === 0 && (
-          <p className='text-muted-foreground text-sm'>
-            {t('No retained content')}
-          </p>
-        )}
-      </section>
-      <section className='space-y-3' aria-label={t('Output')}>
-        {outputParts.map((item) => (
-          <RetainedPart
-            key={item.key}
-            part={item.part}
-            record={props.record}
-            direction='output'
-          />
-        ))}
-        {props.record.output.length === 0 && (
-          <p className='text-muted-foreground text-sm'>
-            {t('No retained content')}
-          </p>
-        )}
-      </section>
+      {props.record.body_expired ? (
+        <p className='text-muted-foreground text-sm'>
+          {t('The request and response bodies have expired.')}
+        </p>
+      ) : (
+        <>
+          <section className='space-y-3' aria-label={t('Input')}>
+            {repeatedCount > 0 && (
+              <>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  aria-controls={historyId}
+                  aria-expanded={showHistory}
+                  onClick={() => setShowHistory(!showHistory)}
+                >
+                  {showHistory
+                    ? t('Hide repeated history')
+                    : t('Show repeated history')}
+                </Button>
+                <div id={historyId} hidden={!showHistory} className='space-y-3'>
+                  {showHistory &&
+                    inputParts
+                      .slice(0, repeatedCount)
+                      .map((item) => (
+                        <RetainedPart
+                          key={item.key}
+                          part={item.part}
+                          record={props.record}
+                          direction='input'
+                        />
+                      ))}
+                </div>
+              </>
+            )}
+            {inputParts.slice(repeatedCount).map((item) => (
+              <RetainedPart
+                key={item.key}
+                part={item.part}
+                record={props.record}
+                direction='input'
+              />
+            ))}
+            {props.record.input.length === 0 && (
+              <p className='text-muted-foreground text-sm'>
+                {t('No retained content')}
+              </p>
+            )}
+          </section>
+          <section className='space-y-3' aria-label={t('Output')}>
+            {outputParts.map((item) => (
+              <RetainedPart
+                key={item.key}
+                part={item.part}
+                record={props.record}
+                direction='output'
+              />
+            ))}
+            {props.record.output.length === 0 && (
+              <p className='text-muted-foreground text-sm'>
+                {t('No retained content')}
+              </p>
+            )}
+          </section>
+        </>
+      )}
     </div>
   )
 }

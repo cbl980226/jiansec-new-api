@@ -327,17 +327,23 @@ describe('model pricing badge', () => {
 })
 
 describe('conversation settings navigation', () => {
-  it.each([
-    [ROLE.ADMIN, '/system-settings/conversation-retention'],
-    [ROLE.SUPER_ADMIN, '/system-settings/site'],
-  ] as const)('role %s enters settings at its available page', (role, url) => {
-    const { result } = sidebarFor(undefined, undefined, true, role)
-    const entries = result.current.flatMap((group) => group.items)
-    expect(
-      entries.find((item) => item.title === 'System Settings')
-    ).toMatchObject({ url, requiredRole: ROLE.ADMIN })
-    expect(
-      entries.find((item) => item.title === 'Conversation audit')
-    ).toMatchObject({ url: '/conversation-retention' })
-  })
+  it.each([ROLE.ADMIN, ROLE.SUPER_ADMIN])(
+    'exposes the audit entry and restricts system settings to super administrators (role %s)',
+    (role) => {
+      const { result } = sidebarFor(undefined, undefined, true, role)
+      const entries = result.current.flatMap((group) => group.items)
+      expect(
+        entries.find((item) => item.title === 'System Settings')
+      ).toMatchObject({
+        url: '/system-settings/site',
+        requiredRole: ROLE.SUPER_ADMIN,
+      })
+      expect(
+        entries.find((item) => item.title === 'Conversation audit')
+      ).toMatchObject({
+        url: '/conversation-retention',
+        requiredRole: ROLE.ADMIN,
+      })
+    }
+  )
 })

@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -33,6 +34,7 @@ func PendingWrites() int64 { return pendingRecords.Load() }
 // Capture belongs to one client request. It never retains a Gin context or credentials.
 type Capture struct {
 	record   model.ConversationRecord
+	audit    *types.ConversationAudit
 	purpose  string
 	in, out  direction
 	finished bool
@@ -142,7 +144,7 @@ func (r *Capture) Finish(status int, stream bool) {
 		r.record.ResponseStatus = "interrupted"
 	}
 	r.record.Truncated = r.in.truncated || r.out.truncated
-	content := types.ConversationContent{Purpose: r.purpose, Input: r.in.content(), Output: r.out.content()}
+	content := types.ConversationContent{Purpose: r.purpose, Input: r.in.content(), Output: r.out.content(), Audit: r.audit}
 	record := r.record
 	if pendingRecords.Add(1) > maxPendingRecords {
 		pendingRecords.Add(-1)
@@ -263,6 +265,12 @@ func Middleware() gin.HandlerFunc {
 		writer := &responseWriter{ResponseWriter: c.Writer, capture: r}
 		c.Writer = writer
 		c.Next()
+		r.audit = requestplugin.ConversationAudit(c)
+		if r.audit != nil && len(r.audit.Attempts) == 0 {
+			// Every adaptor call records an attempt, including unobserved
+			// transports. An empty list means the relay stopped locally.
+			r.audit.Attempts = append(r.audit.Attempts, types.ConversationAuditAttempt{Outcome: "not_sent"})
+		}
 		if r.record.Model == "" {
 			r.record.Model = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 		}

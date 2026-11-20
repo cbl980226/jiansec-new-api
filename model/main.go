@@ -373,13 +373,14 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
-		&ConversationRecord{},
-		&ConversationBody{},
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := migrateConversationRetention(DB); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
