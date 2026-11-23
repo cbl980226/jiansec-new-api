@@ -405,8 +405,9 @@ func TestConversationRetentionRealtimeTextAndTools(t *testing.T) {
 			assert.Equal(t, wantSession, detail.SessionID)
 			assert.Equal(t, "complete", detail.ResponseStatus)
 			assert.Empty(t, detail.CaptureError)
+			assert.Len(t, detail.Input, 2)
+			assert.Contains(t, detail.Input, apptypes.ConversationPart{Role: "system", Kind: "context", Text: "Realtime instructions"})
 			assert.Contains(t, detail.Input, apptypes.ConversationPart{Role: "user", Kind: "text", Text: "Realtime user question"})
-			assert.Contains(t, detail.Input, apptypes.ConversationPart{Role: "tool", Kind: "tool_result", CallID: "call-rt", Text: "tool result"})
 			require.Len(t, detail.Output, 1)
 			assert.Equal(t, "realtime answer", detail.Output[0].Text)
 		})
@@ -470,18 +471,14 @@ func TestConversationRetentionCustomToolsAndMissingMediaMetadata(t *testing.T) {
 		assert.Equal(t, "custom-call", output.CallID)
 		assert.Equal(t, patch[:8192], output.Text)
 		assert.True(t, output.Truncated)
-		calls, results, media := 0, 0, 0
+		assert.Len(t, detail.Input, 3)
+		calls, media := 0, 0
 		for _, part := range detail.Input {
 			switch part.Kind {
 			case "tool_call":
 				calls++
 				assert.Equal(t, "previous-call", part.CallID)
 				assert.Equal(t, patch[:8192], part.Text)
-				assert.True(t, part.Truncated)
-			case "tool_result":
-				results++
-				assert.Equal(t, "previous-call", part.CallID)
-				assert.Equal(t, result[:8192], part.Text)
 				assert.True(t, part.Truncated)
 			case "media":
 				media++
@@ -495,7 +492,6 @@ func TestConversationRetentionCustomToolsAndMissingMediaMetadata(t *testing.T) {
 			}
 		}
 		assert.Equal(t, 1, calls)
-		assert.Equal(t, 1, results)
 		assert.Equal(t, 1, media)
 		assert.Contains(t, detail.Input, apptypes.ConversationPart{Role: "user", Kind: "text", Text: "Question after tool result"})
 	}

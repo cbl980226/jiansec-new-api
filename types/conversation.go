@@ -17,8 +17,7 @@ type ConversationContent struct {
 	Audit   *ConversationAudit `json:"audit,omitempty"`
 }
 
-// ConversationAudit is the policy and evidence for a single model request.
-// Matched values remain in the access-controlled original transcript.
+// ConversationAudit records the policy and structured findings for a single model request.
 type ConversationAudit struct {
 	Mode             string                     `json:"mode"`
 	Group            string                     `json:"group"`

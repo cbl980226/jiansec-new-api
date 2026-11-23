@@ -43,11 +43,12 @@ func (r *Capture) Event(data []byte) {
 		r.out.message(event["item"], fmt.Sprintf("responses:%d", index("output_index")), true, false)
 	case "response.content_part.added", "response.content_part.done":
 		part := object(event["part"])
+		if omittedConversationPartType(str(part["type"])) {
+			return
+		}
 		r.out.text("assistant", "text", fmt.Sprintf("responses:%d:%d", index("output_index"), index("content_index")), str(part["text"]), "", "", 0, false)
-	case "response.reasoning_summary_text.delta":
-		r.out.text("assistant", "reasoning", fmt.Sprintf("responses:%d:reasoning:%d", index("output_index"), index("summary_index")), str(event["delta"]), "", "", 1, true)
-	case "response.reasoning_summary_text.done":
-		r.out.text("assistant", "reasoning", fmt.Sprintf("responses:%d:reasoning:%d", index("output_index"), index("summary_index")), str(event["text"]), "", "", 1, false)
+	case "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done":
+		return
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		response := object(event["response"])
 		r.output(response, false)
@@ -64,8 +65,8 @@ func (r *Capture) Event(data []byte) {
 		switch str(block["type"]) {
 		case "tool_use":
 			r.out.text("assistant", "tool_call", key, jsonText(block["input"]), str(block["name"]), str(block["id"]), 1, false)
-		case "thinking":
-			r.out.text("assistant", "reasoning", key, str(block["thinking"]), "", "", 1, false)
+		case "thinking", "redacted_thinking":
+			return
 		default:
 			r.out.text("assistant", "text", key, str(block["text"]), "", "", 0, false)
 		}
@@ -81,7 +82,7 @@ func (r *Capture) Event(data []byte) {
 			}
 			r.out.text("assistant", "tool_call", key, str(delta["partial_json"]), "", "", 1, true)
 		case "thinking_delta":
-			r.out.text("assistant", "reasoning", key, str(delta["thinking"]), "", "", 1, true)
+			return
 		default:
 			r.out.text("assistant", "text", key, str(delta["text"]), "", "", 0, true)
 		}

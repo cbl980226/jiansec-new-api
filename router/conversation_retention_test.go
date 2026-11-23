@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -78,8 +77,29 @@ func TestConversationRetentionThroughRelay(t *testing.T) {
 	h := newRelayHarness(t)
 	api, adminToken, userToken := newConversationAdminAPI(t, h)
 	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
-	result := h.post(t, "/v1/chat/completions", relayTestBody)
+	const systemInstruction = "Use the configured tools."
+	const developerInstruction = "Keep the response brief."
+	// An oversized definition would mark the record truncated if captured.
+	toolDescription := strings.Repeat("Look up a record. ", 4000)
+	request := fmt.Sprintf(`{
+		"model": %q,
+		"max_tokens": 32,
+		"messages": [
+			{"role":"system","content":%q},
+			{"role":"developer","content":%q},
+			{"role":"user","content":"hello there"},
+			{"role":"assistant","content":"hi"},
+			{"role":"user","content":"Find a record"}
+		],
+		"tools": [{"type":"function","function":{"name":"lookup","description":%q,"parameters":{"type":"object"}}}]
+	}`, relayTestModel, systemInstruction, developerInstruction, toolDescription)
+	result := h.post(t, "/v1/chat/completions", request)
 	require.Equal(t, http.StatusOK, result.status)
+	forwarded := h.upstream.captured()
+	require.Len(t, forwarded, 1)
+	assert.Equal(t, systemInstruction, gjson.Get(forwarded[0].Body, "messages.0.content").String())
+	assert.Equal(t, developerInstruction, gjson.Get(forwarded[0].Body, "messages.1.content").String())
+	assert.True(t, toolDescription == gjson.Get(forwarded[0].Body, "tools.0.function.description").String(), "forward the full tool definition")
 	response := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records", adminToken, "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var listed struct {
@@ -116,7 +136,15 @@ func TestConversationRetentionThroughRelay(t *testing.T) {
 		Data model.ConversationDetail `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(detailResponse.Body.Bytes(), &detail))
-	assert.Contains(t, detail.Data.Input, types.ConversationPart{Role: "user", Kind: "text", Text: "hello there"})
+	assert.False(t, detail.Data.Truncated, "tool definitions must not consume the retention budget")
+	require.Equal(t, 5, len(detail.Data.Input), "retain the instructions and dialogue")
+	assert.Equal(t, []types.ConversationPart{
+		{Role: "system", Kind: "context", Text: systemInstruction},
+		{Role: "developer", Kind: "context", Text: developerInstruction},
+		{Role: "user", Kind: "text", Text: "hello there"},
+		{Role: "assistant", Kind: "text", Text: "hi"},
+		{Role: "user", Kind: "text", Text: "Find a record"},
+	}, detail.Data.Input)
 	assert.Contains(t, detail.Data.Output, types.ConversationPart{Role: "assistant", Kind: "text", Text: "hi"})
 	assert.NotContains(t, detailResponse.Body.String(), "upstream-test-key")
 	assert.NotContains(t, detailResponse.Body.String(), relayTestToken)
@@ -242,7 +270,8 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 
 			detail := latestConversationAuditDetail(t, api, adminToken)
 			assert.Equal(t, userText, detail.Get(`input.#(role=="user").text`).String())
-			assert.Equal(t, toolText, detail.Get(`input.#(kind=="tool_result").text`).String())
+			assert.False(t, detail.Get(`input.#(kind=="tool_result")`).Exists())
+			assert.NotContains(t, detail.Raw, "RPT-4217")
 			if tc.mode != "block" {
 				assert.Equal(t, "hi", detail.Get(`output.#(role=="assistant").text`).String())
 			}
@@ -484,7 +513,7 @@ func TestConversationRetentionBudgetsPreserveRelay(t *testing.T) {
 	require.NoError(t, err)
 	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
 		w.Header().Set("Content-Type", "application/json")
-		body, encodeErr := common.Marshal(map[string]any{"id": "retained", "object": "chat.completion", "model": relayTestModel, "choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": answer, "tool_calls": []any{map[string]any{"id": "call-1", "type": "function", "function": map[string]any{"name": "lookup", "arguments": arguments}}}}, "finish_reason": "stop"}}, "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}})
+		body, encodeErr := common.Marshal(map[string]any{"id": "retained", "object": "chat.completion", "model": relayTestModel, "choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": answer, "reasoning_content": "reasoning note", "tool_calls": []any{map[string]any{"id": "call-1", "type": "function", "function": map[string]any{"name": "lookup", "arguments": arguments}}}}, "finish_reason": "stop"}}, "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}})
 		if encodeErr != nil {
 			panic(encodeErr)
 		}
@@ -493,6 +522,7 @@ func TestConversationRetentionBudgetsPreserveRelay(t *testing.T) {
 	result := h.post(t, "/v1/chat/completions", string(requestBody))
 	require.Equal(t, http.StatusOK, result.status)
 	assert.Contains(t, result.body, "-answer-tail", "retention must not truncate the client response")
+	assert.Contains(t, result.body, "reasoning note")
 	var forwarded struct {
 		Messages []struct {
 			Content string `json:"content"`
@@ -515,10 +545,12 @@ func TestConversationRetentionBudgetsPreserveRelay(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &detail))
 	assert.True(t, detail.Data.Truncated)
+	assert.False(t, gjson.GetBytes(response.Body.Bytes(), `data.output.#(kind=="reasoning")`).Exists())
 	assert.Contains(t, detail.Data.Input, types.ConversationPart{Role: "user", Kind: "text", Text: "当前问题必须保留"})
 	for _, parts := range [][]types.ConversationPart{detail.Data.Input, detail.Data.Output} {
 		bytesKept := 0
 		for _, part := range parts {
+			assert.False(t, strings.ContainsRune(part.Text, '\uFFFD'), "truncation must preserve complete UTF-8 characters")
 			bytesKept += len(part.Text)
 			if strings.HasPrefix(part.Kind, "tool_") {
 				assert.LessOrEqual(t, len(part.Text), 8*1024)
@@ -731,10 +763,10 @@ func TestConversationAuditSettingsCommitPolicyAndRetentionTogether(t *testing.T)
 }
 
 func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {
-	const claudeReply = `{"id":"msg-1","type":"message","role":"assistant","model":"gpt-4o-mini","content":[{"type":"tool_use","id":"call-output","name":"lookup","input":{"query":"weather"}},{"type":"text","text":"reply tail"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`
-	const responsesReply = `{"id":"resp-1","object":"response","status":"completed","model":"gpt-4o-mini","output":[{"type":"function_call","id":"fc-1","call_id":"call-output","name":"lookup","arguments":"{\"query\":\"weather\"}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply tail"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`
-	const geminiReply = `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"query":"weather"}}},{"text":"reply tail"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}`
-	geminiThought, err := common.Marshal(map[string]any{"candidates": []any{map[string]any{"index": 0, "content": map[string]any{"role": "model", "parts": []any{map[string]any{"thought": true, "text": strings.Repeat("思考", 11000)}}}}}})
+	const claudeReply = `{"id":"msg-1","type":"message","role":"assistant","model":"gpt-4o-mini","content":[{"type":"thinking","thinking":"reasoning note","signature":"c2ln"},{"type":"tool_use","id":"call-output","name":"lookup","input":{"query":"weather"}},{"type":"text","text":"reply tail"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`
+	const responsesReply = `{"id":"resp-1","object":"response","status":"completed","model":"gpt-4o-mini","output":[{"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"reasoning note"}]},{"type":"function_call","id":"fc-1","call_id":"call-output","name":"lookup","arguments":"{\"query\":\"weather\"}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply tail"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`
+	const geminiReply = `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"thought":true,"text":"reasoning note"},{"functionCall":{"name":"lookup","args":{"query":"weather"}}},{"text":"reply tail"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}`
+	geminiThought, err := common.Marshal(map[string]any{"candidates": []any{map[string]any{"index": 0, "content": map[string]any{"role": "model", "parts": []any{map[string]any{"thought": true, "text": "reasoning note " + strings.Repeat("思考", 11000)}}}}}})
 	require.NoError(t, err)
 	cases := []struct {
 		name, path, request, reply, outputCallID string
@@ -745,14 +777,17 @@ func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {
 			request: `{"model":"gpt-4o-mini","max_tokens":32,"system":"system context","messages":[{"role":"user","content":"current question"},{"role":"assistant","content":[{"type":"tool_use","id":"call-input","name":"lookup","input":{"query":"weather"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-input","content":"sun"}]}]}`,
 			reply:   claudeReply, events: []string{
 				`{"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","model":"gpt-4o-mini","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}`,
-				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-output","name":"lookup","input":{}}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"weather\"}"}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"reasoning note"}}`,
 				`{"type":"content_block_stop","index":0}`,
-				`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"reply "}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"tail"}}`,
+				`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-output","name":"lookup","input":{}}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"weather\"}"}}`,
 				`{"type":"content_block_stop","index":1}`,
+				`{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"reply "}}`,
+				`{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"tail"}}`,
+				`{"type":"content_block_stop","index":2}`,
 				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
 				`{"type":"message_stop"}`,
 			}},
@@ -760,10 +795,14 @@ func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {
 			request: `{"model":"gpt-4o-mini","max_output_tokens":32,"instructions":"system context","input":[{"role":"user","content":"current question"},{"type":"function_call","call_id":"call-input","name":"lookup","arguments":"{\"query\":\"weather\"}"},{"type":"function_call_output","call_id":"call-input","output":"sun"}]}`,
 			reply:   responsesReply, events: []string{
 				`{"type":"response.created","response":{"id":"resp-1","status":"in_progress"}}`,
-				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc-1","call_id":"call-output","name":"lookup","arguments":""}}`,
-				`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\"weather\"}"}`,
-				`{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"reply "}`,
-				`{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"tail"}`,
+				`{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"reasoning note"}`,
+				`{"type":"response.reasoning_summary_text.done","output_index":0,"summary_index":0,"text":"reasoning note"}`,
+				`{"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":"rs-1","part":{"type":"reasoning_text","text":""}}`,
+				`{"type":"response.content_part.done","output_index":0,"content_index":0,"item_id":"rs-1","part":{"type":"reasoning_text","text":"reasoning detail"}}`,
+				`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc-1","call_id":"call-output","name":"lookup","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"query\":\"weather\"}"}`,
+				`{"type":"response.output_text.delta","output_index":2,"content_index":0,"delta":"reply "}`,
+				`{"type":"response.output_text.delta","output_index":2,"content_index":0,"delta":"tail"}`,
 				`{"type":"response.completed","response":` + responsesReply + `}`,
 			}},
 		{name: "gemini", path: "/v1beta/models/" + relayTestModel + ":generateContent", channel: constant.ChannelTypeGemini,
@@ -808,6 +847,10 @@ func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {
 				outcome := h.post(t, path, string(body))
 				require.Equal(t, http.StatusOK, outcome.status, outcome.body)
 				assert.Contains(t, outcome.body, "tail")
+				assert.Contains(t, outcome.body, "reasoning note")
+				if tc.name == "responses" && stream {
+					assert.Contains(t, outcome.body, "reasoning detail")
+				}
 				listedResponse := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records", adminToken, "")
 				require.Equal(t, http.StatusOK, listedResponse.Code)
 				var listed struct {
@@ -824,33 +867,20 @@ func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {
 				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &detail))
 				assert.Empty(t, detail.Data.CaptureError)
 				assert.Equal(t, "complete", detail.Data.ResponseStatus)
+				assert.False(t, detail.Data.Truncated, "reasoning must not consume the retention budget")
+				assert.Contains(t, detail.Data.Input, types.ConversationPart{Role: "system", Kind: "context", Text: "system context"})
 				assert.Contains(t, detail.Data.Input, types.ConversationPart{Role: "user", Kind: "text", Text: "current question"})
-				inputCalls, inputResults, outputCalls, answers := 0, 0, 0, 0
-				reasoning, outputBytes := 0, 0
+				assert.Len(t, detail.Data.Input, 3, "retain the instructions, question and tool call")
+				inputCalls, outputCalls, answers := 0, 0, 0
 				for _, part := range detail.Data.Input {
 					if part.Kind == "tool_call" {
 						inputCalls++
 						assert.Equal(t, "lookup", part.Name)
 						assert.JSONEq(t, `{"query":"weather"}`, part.Text)
 					}
-					if part.Kind == "tool_result" {
-						inputResults++
-						assert.Contains(t, part.Text, "sun")
-						if tc.name != "gemini" {
-							assert.Equal(t, "call-input", part.CallID)
-						}
-					}
 				}
+				assert.Equal(t, 2, len(detail.Data.Output), "retain the reply and tool call")
 				for _, part := range detail.Data.Output {
-					outputBytes += len(part.Text)
-					assert.True(t, utf8.ValidString(part.Text))
-					if part.Kind == "reasoning" {
-						reasoning++
-						assert.True(t, strings.HasPrefix(part.Text, "思考"))
-						assert.NotContains(t, part.Text, "reply tail")
-						assert.True(t, part.Truncated)
-					}
-
 					if part.Kind == "tool_call" {
 						outputCalls++
 						assert.Equal(t, "lookup", part.Name)
@@ -863,14 +893,8 @@ func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {
 					}
 				}
 				assert.Equal(t, 1, inputCalls)
-				assert.Equal(t, 1, inputResults)
 				assert.Equal(t, 1, outputCalls)
 				assert.Equal(t, 1, answers)
-				if tc.name == "gemini" && stream {
-					assert.Equal(t, 1, reasoning)
-					assert.LessOrEqual(t, outputBytes, 64*1024)
-				}
-
 			})
 		}
 	}

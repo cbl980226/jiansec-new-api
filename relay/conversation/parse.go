@@ -25,15 +25,19 @@ func (d *direction) text(role, kind, key, text, name, callID string, priority in
 	if text == "" && name == "" && callID == "" {
 		return
 	}
-	d.put(key, types.ConversationPart{Role: role, Kind: kind, Text: text, Name: name, CallID: callID}, priority, appendText, kind == "tool_call" || kind == "tool_result" || name == "Tool definition")
+	d.put(key, types.ConversationPart{Role: role, Kind: kind, Text: text, Name: name, CallID: callID}, priority, appendText, kind == "tool_call")
 }
 func (d *direction) message(v any, key string, output bool, appendText bool) {
+	m := object(v)
+	role := str(m["role"])
+	messageType := str(m["type"])
+	if role == "tool" || role == "function" || omittedConversationPartType(messageType) {
+		return
+	}
 	if key == "" {
 		key = fmt.Sprintf("input:%d", d.next)
 		d.next++
 	}
-	m := object(v)
-	role := str(m["role"])
 	if role == "" {
 		if output {
 			role = "assistant"
@@ -51,18 +55,11 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 	if role == "system" || role == "developer" {
 		priority, kind = 2, "context"
 	}
-	if role == "user" && !output && userMessageHasContent(m) {
-		d.newUserMessage()
-		priority = 0
-	}
-	if role == "tool" || role == "function" {
-		priority, kind = 1, "tool_result"
-	}
 	name, callID := str(m["name"]), str(m["tool_call_id"])
 	if callID == "" {
 		callID = str(m["call_id"])
 	}
-	switch str(m["type"]) {
+	switch messageType {
 	case "function_call", "custom_tool_call", "tool_use":
 		args := m["arguments"]
 		if args == nil {
@@ -76,46 +73,28 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 		}
 		d.text("assistant", "tool_call", key+":tool", jsonText(args), name, callID, 1, appendText)
 		return
-	case "function_call_output", "custom_tool_call_output", "tool_result":
-		content := m["output"]
-		if content == nil {
-			content = m["content"]
-		}
-		if callID == "" {
-			callID = str(m["tool_use_id"])
-		}
-		d.text("tool", "tool_result", key+":tool", toolResultText(content), name, callID, 1, appendText)
-		return
-	case "reasoning":
-		for i, item := range array(m["summary"]) {
-			d.text("assistant", "reasoning", fmt.Sprintf("%s:reasoning:%d", key, i), str(object(item)["text"]), "", "", 1, appendText)
-		}
-		return
+	}
+	if role == "user" && !output && userMessageHasContent(m) {
+		d.newUserMessage()
+		priority = 0
 	}
 	content := m["content"]
 	if content == nil {
 		content = m["parts"]
-	}
-	if kind == "tool_result" {
-		d.text(role, kind, key+":0", toolResultText(content), name, callID, 1, appendText)
-		return
 	}
 	if s, ok := content.(string); ok {
 		d.text(role, kind, key+":0", s, name, callID, priority, appendText)
 	}
 	for i, item := range array(content) {
 		part := object(item)
+		partType := str(part["type"])
+		if omittedConversationPartType(partType) {
+			continue
+		}
 		partKey := fmt.Sprintf("%s:%d", key, i)
-		ptype := str(part["type"])
-		switch ptype {
-		case "tool_use", "function_call", "custom_tool_call", "tool_result", "function_call_output", "custom_tool_call_output":
+		switch partType {
+		case "tool_use", "function_call", "custom_tool_call":
 			d.message(part, partKey, output, appendText)
-		case "thinking", "reasoning":
-			text := str(part["thinking"])
-			if text == "" {
-				text = str(part["text"])
-			}
-			d.text(role, "reasoning", partKey, text, "", "", 1, appendText)
 		case "image", "image_url", "input_image", "input_audio", "audio", "output_audio", "file", "input_file", "document", "video":
 			d.text(role, "media", partKey+":media", mediaText(part), "", "", priority, false)
 			d.text(role, "text", partKey, str(part["transcript"]), "", "", priority, appendText)
@@ -132,18 +111,12 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 					d.next++
 				}
 				d.text("assistant", "tool_call", toolKey, jsonText(f["args"]), str(f["name"]), str(f["id"]), 1, false)
-			} else if f := object(part["functionResponse"]); f != nil {
-				d.text("tool", "tool_result", partKey, jsonText(f["response"]), str(f["name"]), str(f["id"]), 1, false)
-			} else {
+			} else if object(part["functionResponse"]) == nil && part["thought"] != true {
 				text := str(part["text"])
 				if text == "" {
 					text = str(part["refusal"])
 				}
-				pk, partPriority := kind, priority
-				if part["thought"] == true {
-					pk, partKey, partPriority = "reasoning", partKey+":reasoning", 1
-				}
-				d.text(role, pk, partKey, text, name, callID, partPriority, appendText)
+				d.text(role, kind, partKey, text, name, callID, priority, appendText)
 			}
 		}
 	}
@@ -157,9 +130,6 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 	}
 	if f := object(m["function_call"]); f != nil {
 		d.text("assistant", "tool_call", key+":tool:0", str(f["arguments"]), str(f["name"]), "", 1, appendText)
-	}
-	for _, field := range []string{"reasoning_content", "reasoning"} {
-		d.text(role, "reasoning", key+":"+field, str(m[field]), "", "", 1, appendText)
 	}
 }
 func mediaText(part map[string]any) string {
@@ -250,18 +220,6 @@ func (r *Capture) input(body map[string]any) {
 	if v := body["system_instruction"]; v != nil {
 		r.in.message(map[string]any{"role": "system", "parts": object(v)["parts"]}, "", false, false)
 	}
-	for _, tool := range array(body["tools"]) {
-		declarations := array(object(tool)["functionDeclarations"])
-		if declarations == nil {
-			declarations = array(object(tool)["function_declarations"])
-		}
-		if declarations == nil {
-			declarations = []any{tool}
-		}
-		for _, definition := range declarations {
-			r.in.text("system", "context", "", jsonText(definition), "Tool definition", "", 1, false)
-		}
-	}
 	for _, key := range []string{"messages", "input", "contents"} {
 		if s, ok := body[key].(string); ok {
 			r.in.newUserMessage()
@@ -323,7 +281,16 @@ func (r *Capture) output(body map[string]any, stream bool) {
 	}
 }
 
-// A Claude tool result is carried in a user envelope but is not a new user question.
+func omittedConversationPartType(kind string) bool {
+	switch kind {
+	case "function_call_output", "custom_tool_call_output", "tool_result",
+		"reasoning", "reasoning_text", "thinking", "redacted_thinking":
+		return true
+	}
+	return false
+}
+
+// Some protocols carry tool results in a user envelope.
 func userMessageHasContent(message map[string]any) bool {
 	content := message["content"]
 	if content == nil {
@@ -334,32 +301,9 @@ func userMessageHasContent(message map[string]any) bool {
 	}
 	for _, item := range array(content) {
 		part := object(item)
-		kind := str(part["type"])
-		if kind != "tool_result" && kind != "function_call_output" && kind != "custom_tool_call_output" && part["functionResponse"] == nil {
+		if !omittedConversationPartType(str(part["type"])) && part["functionResponse"] == nil && part["thought"] != true {
 			return true
 		}
 	}
 	return false
-}
-
-func toolResultText(value any) string {
-	items, ok := value.([]any)
-	if !ok {
-		return jsonText(value)
-	}
-	var text strings.Builder
-	for _, item := range items {
-		part := object(item)
-		if part == nil {
-			text.WriteString(jsonText(item))
-		} else if str(part["type"]) == "text" || str(part["type"]) == "input_text" || str(part["type"]) == "output_text" {
-			text.WriteString(str(part["text"]))
-		} else {
-			text.WriteString(mediaText(part))
-		}
-		if text.Len() > toolBudget {
-			break
-		}
-	}
-	return text.String()
 }
