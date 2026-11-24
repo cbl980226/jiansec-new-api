@@ -16,7 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+export interface ConversationRange {
+  start: number
+  end: number
+  category: string
+  rule?: string
+}
+
 export interface ConversationPart {
+  ranges?: ConversationRange[]
+  ranges_truncated?: boolean
   role: string
   kind: 'text' | 'context' | 'tool_call' | 'tool_result' | 'media' | 'reasoning'
   name?: string
@@ -51,6 +60,19 @@ export interface ConversationSummary extends ConversationRecord {
   models: string[]
 }
 
+export type PrivacyHitAction =
+  | 'observed'
+  | 'replaced'
+  | 'blocked'
+  | 'mixed'
+  | 'unknown'
+
+export interface PrivacyHit extends ConversationSummary {
+  mode: Exclude<AuditMode, 'off'>
+  categories: string[]
+  action: PrivacyHitAction
+}
+
 export interface ConversationDetail extends ConversationRecord {
   body_expired?: boolean
   purpose?: 'chat' | 'title' | 'compact'
@@ -74,6 +96,7 @@ export interface ConversationAudit {
   mode: AuditMode
   group: string
   inspection_failed?: boolean
+  matched_categories?: string[]
   omitted_findings?: number
   findings: AuditFinding[]
   attempts: {
@@ -82,6 +105,7 @@ export interface ConversationAudit {
     outcome: 'blocked' | 'sent' | 'unknown' | 'not_sent'
     content_status?: 'clear' | 'matched' | 'unchecked'
     findings?: AuditFinding[]
+    matched_categories?: string[]
     omitted_findings?: number
   }[]
 }
@@ -95,6 +119,9 @@ export interface AuditPolicy {
 export interface ConversationFilters {
   p: number
   page_size: number
+  username?: string
+  category?: string
+  mode?: string
   user_id?: number
   start_timestamp?: number
   end_timestamp?: number

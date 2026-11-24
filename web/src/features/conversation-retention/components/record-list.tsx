@@ -25,6 +25,7 @@ import { toast } from 'sonner'
 import {
   BadgeListCell,
   DataTablePage,
+  DataTableRow,
   TruncatedCell,
   useDataTable,
 } from '@/components/data-table'
@@ -32,25 +33,44 @@ import { SectionPageLayout } from '@/components/layout'
 import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
+import { sensitiveDataCategories } from '@/lib/sensitive-data'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getRecords } from '../api'
-import type { ConversationFilters, ConversationSummary } from '../types'
+import { getPrivacyHits, getRecords } from '../api'
+import { privacyActionColors, privacyActionLabels } from '../audit-policy'
+import type {
+  ConversationFilters,
+  ConversationPage,
+  ConversationSummary,
+  PrivacyHit,
+} from '../types'
 import { useConversationCleanup } from '../use-conversation-cleanup'
 import { CleanupActions } from './cleanup-actions'
 import { RecordFilters } from './record-filters'
 import { RecordSheet } from './record-sheet'
 
-const emptyRecords: ConversationSummary[] = []
-
+type ListedRecord = ConversationSummary | PrivacyHit
+const emptyRecords: ListedRecord[] = []
+// Keep the shared columns aligned as the remaining columns change between views.
+const columnWidths: Record<string, string> = {
+  title: 'w-[25rem]',
+  created_at: 'w-40',
+  username: 'w-[7.5rem]',
+  categories: 'w-[10.75rem]',
+  mode: 'w-[5.5rem]',
+  tool: 'w-[7.5rem]',
+  actions: 'w-24',
+}
 // The latest request ID of a session changes as new requests arrive.
 function selectionKey(row: ConversationSummary) {
   return row.conversation_key && row.session_id
@@ -67,6 +87,8 @@ export function RecordList(props: { auditSettings: ReactNode }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const userId = useAuthStore((state) => state.auth.user?.id)
+  const [view, setView] = useState<'all' | 'hits'>('all')
+  const privacyHits = view === 'hits'
   const [page, setPage] = useState<ConversationFilters>({ p: 1, page_size: 20 })
   const [draft, setDraft] = useState<
     Omit<ConversationFilters, 'p' | 'page_size'>
@@ -82,9 +104,14 @@ export function RecordList(props: { auditSettings: ReactNode }) {
     draft.user_id !== undefined &&
     (!Number.isInteger(draft.user_id) || draft.user_id < 1)
   const invalid = invalidRange || invalidUser
-  const query = useQuery({
-    queryKey: ['conversation-retention', userId, 'records', page],
-    queryFn: () => getRecords(page),
+  const query = useQuery<ConversationPage<ListedRecord>>({
+    queryKey: [
+      'conversation-retention',
+      userId,
+      privacyHits ? 'privacy-hits' : 'records',
+      page,
+    ],
+    queryFn: () => (privacyHits ? getPrivacyHits(page) : getRecords(page)),
     retry: false,
   })
   const records = query.isError
@@ -113,11 +140,93 @@ export function RecordList(props: { auditSettings: ReactNode }) {
     setSelection(next)
   }
 
-  const columns: ColumnDef<ConversationSummary>[] = [
+  const hitColumns: ColumnDef<ListedRecord>[] = [
+    {
+      id: 'categories',
+      header: t('Privacy category'),
+      cell: ({ row }) =>
+        'categories' in row.original && (
+          <div className='w-[8.75rem] max-w-full'>
+            <BadgeListCell
+              fitWidth
+              expandable
+              items={row.original.categories.map((category) => (
+                <Badge
+                  key={category}
+                  variant='secondary'
+                  className='bg-info/10 text-info'
+                >
+                  {t(
+                    category === 'ip'
+                      ? 'IP address'
+                      : sensitiveDataCategories[category] || category
+                  )}
+                </Badge>
+              ))}
+            />
+          </div>
+        ),
+    },
+    {
+      id: 'mode',
+      header: t('Policy mode'),
+      cell: ({ row }) =>
+        'mode' in row.original && (
+          <span className='text-muted-foreground font-mono text-xs'>
+            {row.original.mode}
+          </span>
+        ),
+    },
+    {
+      id: 'action',
+      header: t('Handling result'),
+      cell: ({ row }) =>
+        'action' in row.original && (
+          <StatusBadge
+            variant={privacyActionColors[row.original.action]}
+            type='badge'
+            copyable={false}
+            className='bg-muted data-[action=replaced]:bg-success/10 data-[action=blocked]:bg-destructive/10'
+            data-action={row.original.action}
+            label={t(privacyActionLabels[row.original.action])}
+          />
+        ),
+    },
+  ]
+  const sessionColumns: ColumnDef<ListedRecord>[] = [
+    {
+      accessorKey: 'models',
+      header: t('Model'),
+      cell: ({ row }) => (
+        <BadgeListCell
+          expandable
+          max={1}
+          items={row.original.models.map((model) => (
+            <StatusBadge
+              key={model}
+              label={model}
+              copyable={false}
+              variant='neutral'
+              className='bg-muted/20 text-foreground h-6 max-w-[12rem] border px-2 text-[13px] font-normal'
+            />
+          ))}
+        />
+      ),
+    },
+    {
+      accessorKey: 'tool',
+      header: t('Tool'),
+      cell: ({ row }) => (
+        <TruncatedCell className='max-w-[7.5rem]' tabIndex={0}>
+          {row.original.tool || '—'}
+        </TruncatedCell>
+      ),
+    },
+  ]
+  const columns: ColumnDef<ListedRecord>[] = [
     {
       accessorKey: 'title',
       header: t('Conversation'),
-      size: 400,
       cell: ({ row }) => {
         let calls = t('Independent request')
         if (row.original.conversation_key) {
@@ -171,8 +280,7 @@ export function RecordList(props: { auditSettings: ReactNode }) {
     },
     {
       accessorKey: 'created_at',
-      header: t('Last activity'),
-      size: 160,
+      header: privacyHits ? t('Hit time') : t('Last activity'),
       cell: ({ row }) => (
         <span className='font-mono text-xs whitespace-nowrap tabular-nums'>
           {dayjs.unix(row.original.created_at).format('YYYY-MM-DD HH:mm:ss')}
@@ -182,7 +290,6 @@ export function RecordList(props: { auditSettings: ReactNode }) {
     {
       accessorKey: 'username',
       header: t('User'),
-      size: 120,
       cell: ({ row }) => {
         const username = row.original.username
         return (
@@ -205,36 +312,7 @@ export function RecordList(props: { auditSettings: ReactNode }) {
         )
       },
     },
-    {
-      accessorKey: 'models',
-      header: t('Model'),
-      size: 230,
-      cell: ({ row }) => (
-        <BadgeListCell
-          expandable
-          max={1}
-          items={row.original.models.map((model) => (
-            <StatusBadge
-              key={model}
-              label={model}
-              copyable={false}
-              variant='neutral'
-              className='bg-muted/20 text-foreground h-6 max-w-[12rem] border px-2 text-[13px] font-normal'
-            />
-          ))}
-        />
-      ),
-    },
-    {
-      accessorKey: 'tool',
-      header: t('Tool'),
-      size: 120,
-      cell: ({ row }) => (
-        <TruncatedCell className='max-w-[7.5rem]' tabIndex={0}>
-          {row.original.tool || '—'}
-        </TruncatedCell>
-      ),
-    },
+    ...(privacyHits ? hitColumns : sessionColumns),
     {
       id: 'actions',
       header: () => (
@@ -242,7 +320,6 @@ export function RecordList(props: { auditSettings: ReactNode }) {
           {t('Actions')}
         </span>
       ),
-      size: 76,
       cell: ({ row }) => (
         <Button
           variant='ghost'
@@ -252,7 +329,7 @@ export function RecordList(props: { auditSettings: ReactNode }) {
           aria-hidden={selection !== null}
           onClick={() => setSelected(row.original)}
         >
-          {t('Details')}
+          {privacyHits ? t('View request') : t('Details')}
         </Button>
       ),
     },
@@ -298,112 +375,166 @@ export function RecordList(props: { auditSettings: ReactNode }) {
         {t('Conversation audit')}
       </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        <CleanupActions
-          cleanup={cleanup}
-          selection={selection}
-          pageChecked={pageChecked}
-          pagePartiallyChecked={pagePartiallyChecked}
-          pageAvailable={records.length > 0}
-          onCheckPage={(checked) => toggleRows(records, checked)}
-          onEnterSelection={() => setSelection(new Map())}
-          onExitSelection={() => setSelection(null)}
-        />
+        {!privacyHits && (
+          <CleanupActions
+            cleanup={cleanup}
+            selection={selection}
+            pageChecked={pageChecked}
+            pagePartiallyChecked={pagePartiallyChecked}
+            pageAvailable={records.length > 0}
+            onCheckPage={(checked) => toggleRows(records, checked)}
+            onEnterSelection={() => setSelection(new Map())}
+            onExitSelection={() => setSelection(null)}
+          />
+        )}
         {!selection && props.auditSettings}
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
-        <div className='space-y-4'>
-          <RecordFilters
-            table={table}
-            filters={draft}
-            onChange={(patch) =>
-              setDraft((previous) => ({ ...previous, ...patch }))
-            }
-            onReset={() => {
-              if (selection) setSelection(new Map())
-              setDraft({})
-              setPage({ p: 1, page_size: page.page_size })
-            }}
-            onSearch={() => {
-              if (invalid) return
-              const sameFilters = (
-                [
-                  'user_id',
-                  'start_timestamp',
-                  'end_timestamp',
-                  'model',
-                  'tool',
-                ] as const
-              ).every((key) => page[key] === draft[key])
-              if (page.p === 1 && sameFilters) void query.refetch()
-              else {
-                if (selection && !sameFilters) setSelection(new Map())
-                setPage({ ...draft, p: 1, page_size: page.page_size })
-              }
-            }}
-            isFetching={query.isFetching}
-          />
-          {invalid && (
-            <Alert variant='destructive'>
-              <AlertDescription>
-                {invalidRange
-                  ? t('End time must be after start time')
-                  : t('Invalid conversation filters')}
-              </AlertDescription>
-            </Alert>
-          )}
-          {query.isError && (
-            <Alert variant='destructive'>
-              <AlertDescription>
-                {t('Failed to load conversation records')}
-                <Button
-                  variant='outline'
-                  size='sm'
-                  onClick={() => void query.refetch()}
-                >
-                  {t('Retry')}
-                </Button>
-              </AlertDescription>
-            </Alert>
-          )}
-          <div className='conversation-records-table bg-card overflow-hidden rounded-2xl border [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3'>
-            <DataTablePage
+        <Tabs
+          value={view}
+          onValueChange={(value) => {
+            if (value !== 'all' && value !== 'hits') return
+            setView(value)
+            setSelected(null)
+            setSelection(null)
+            setDraft({})
+            setPage({ p: 1, page_size: page.page_size })
+          }}
+          className='gap-4'
+        >
+          <TabsList aria-label={t('Conversation audit')}>
+            <TabsTrigger value='all'>{t('All conversations')}</TabsTrigger>
+            <TabsTrigger value='hits'>{t('Privacy hits')}</TabsTrigger>
+          </TabsList>
+          <TabsContent value={view} className='space-y-4'>
+            <RecordFilters
+              privacyHits={privacyHits}
               table={table}
-              columns={columns}
-              isLoading={query.isPending}
+              filters={draft}
+              onChange={(patch) =>
+                setDraft((previous) => ({ ...previous, ...patch }))
+              }
+              onReset={() => {
+                if (selection) setSelection(new Map())
+                setDraft({})
+                setPage({ p: 1, page_size: page.page_size })
+              }}
+              onSearch={() => {
+                if (invalid) return
+                const sameFilters = (
+                  [
+                    'username',
+                    'category',
+                    'mode',
+                    'user_id',
+                    'start_timestamp',
+                    'end_timestamp',
+                    'model',
+                    'tool',
+                  ] as const
+                ).every((key) => page[key] === draft[key])
+                if (page.p === 1 && sameFilters) void query.refetch()
+                else {
+                  if (selection && !sameFilters) setSelection(new Map())
+                  setPage({ ...draft, p: 1, page_size: page.page_size })
+                }
+              }}
               isFetching={query.isFetching}
-              fixedHeight={false}
-              paginationInFooter={false}
-              toolbarProps={null}
-              applyHeaderSize
-              className='space-y-0 sm:space-y-0'
-              tableClassName='rounded-none border-0'
-              tableHeaderClassName='bg-muted/50 [&_th]:h-11 [&_th]:px-4 [&_th]:text-[13px] [&_th]:font-medium [&_th]:text-foreground'
-              getRowClassName={(row, context) =>
-                cn(
-                  !context.isMobile && 'h-16',
-                  (row.original.id === selected?.id ||
-                    selection?.has(selectionKey(row.original))) &&
-                    'bg-primary/5'
-                )
-              }
-              getColumnClassName={(columnId) =>
-                cn(
-                  'px-4 text-[13px]',
-                  columnId === 'title' && '[&:has([role=checkbox])]:pr-4',
-                  columnId === 'actions' && 'text-right'
-                )
-              }
-              emptyTitle={
-                query.isError
-                  ? t('Failed to load conversation records')
-                  : t('No records')
-              }
             />
-          </div>
-          {selected !== null && (
-            <RecordSheet record={selected} onClose={() => setSelected(null)} />
-          )}
-        </div>
+            {invalid && (
+              <Alert variant='destructive'>
+                <AlertDescription>
+                  {invalidRange
+                    ? t('End time must be after start time')
+                    : t('Invalid conversation filters')}
+                </AlertDescription>
+              </Alert>
+            )}
+            {query.isError && (
+              <Alert variant='destructive'>
+                <AlertDescription>
+                  {t('Failed to load conversation records')}
+                  <Button
+                    variant='outline'
+                    size='sm'
+                    onClick={() => void query.refetch()}
+                  >
+                    {t('Retry')}
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
+            <div className='conversation-records-table bg-card overflow-hidden rounded-2xl border [&_table]:min-w-[72rem] [&_table]:table-fixed [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3'>
+              <DataTablePage
+                table={table}
+                columns={columns}
+                isLoading={query.isPending}
+                isFetching={query.isFetching}
+                fixedHeight={false}
+                paginationInFooter={false}
+                toolbarProps={null}
+                className='space-y-0 sm:space-y-0'
+                tableClassName='rounded-none border-0'
+                tableHeaderClassName='bg-muted/50 [&_th]:h-11 [&_th]:px-4 [&_th]:text-[13px] [&_th]:font-medium [&_th]:text-foreground'
+                renderRow={
+                  privacyHits
+                    ? (row, helpers) => (
+                        <DataTableRow
+                          key={row.id}
+                          row={row}
+                          className='h-16 cursor-pointer'
+                          getColumnClassName={(id) =>
+                            helpers.getCellClassName(id)
+                          }
+                          onClick={(event) => {
+                            if (
+                              !event.currentTarget.contains(
+                                event.target as Node
+                              ) ||
+                              (event.target as Element).closest(
+                                'button, a, [role="button"]'
+                              )
+                            ) {
+                              return
+                            }
+                            setSelected(row.original)
+                          }}
+                        />
+                      )
+                    : undefined
+                }
+                getRowClassName={(row, context) =>
+                  cn(
+                    !context.isMobile && 'h-16',
+                    (row.original.id === selected?.id ||
+                      selection?.has(selectionKey(row.original))) &&
+                      'bg-primary/5'
+                  )
+                }
+                getColumnClassName={(columnId, kind) =>
+                  cn(
+                    'px-4 text-[13px]',
+                    kind === 'header' && columnWidths[columnId],
+                    columnId === 'title' && '[&:has([role=checkbox])]:pr-4',
+                    columnId === 'actions' && 'text-right'
+                  )
+                }
+                emptyTitle={
+                  query.isError
+                    ? t('Failed to load conversation records')
+                    : t('No records')
+                }
+              />
+            </div>
+            {selected !== null && (
+              <RecordSheet
+                privacyHit={privacyHits}
+                record={selected}
+                onClose={() => setSelected(null)}
+              />
+            )}
+          </TabsContent>
+        </Tabs>
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )

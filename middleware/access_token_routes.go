@@ -43,18 +43,20 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// Conversation bodies and retention controls require an administrator's
 	// dashboard session; no existing PAT scope grants access to this content.
-	"GET /api/conversation-retention/records":               accessTokenSessionRule,
-	"GET /api/conversation-retention/audit-settings":        accessTokenSessionRule,
-	"PUT /api/conversation-retention/audit-settings":        accessTokenSessionRule,
-	"GET /api/conversation-retention/audit-policy":          accessTokenSessionRule,
-	"PUT /api/conversation-retention/audit-policy":          accessTokenSessionRule,
-	"GET /api/conversation-retention/models":                accessTokenSessionRule,
-	"GET /api/conversation-retention/records/:id":           accessTokenSessionRule,
-	"GET /api/conversation-retention/sessions/:key/records": accessTokenSessionRule,
-	"GET /api/conversation-retention/settings":              accessTokenSessionRule,
-	"PUT /api/conversation-retention/settings":              accessTokenSessionRule,
-	"POST /api/conversation-retention/cleanup":              accessTokenSessionRule,
-	"GET /api/conversation-retention/cleanup/:id":           accessTokenSessionRule,
+	"GET /api/conversation-retention/records":                    accessTokenSessionRule,
+	"GET /api/conversation-retention/privacy-hits":               accessTokenSessionRule,
+	"GET /api/conversation-retention/audit-settings":             accessTokenSessionRule,
+	"PUT /api/conversation-retention/audit-settings":             accessTokenSessionRule,
+	"GET /api/conversation-retention/audit-policy":               accessTokenSessionRule,
+	"PUT /api/conversation-retention/audit-policy":               accessTokenSessionRule,
+	"GET /api/conversation-retention/models":                     accessTokenSessionRule,
+	"GET /api/conversation-retention/records/:id":                accessTokenSessionRule,
+	"GET /api/conversation-retention/sessions/:key/records":      accessTokenSessionRule,
+	"GET /api/conversation-retention/sessions/:key/privacy-hits": accessTokenSessionRule,
+	"GET /api/conversation-retention/settings":                   accessTokenSessionRule,
+	"PUT /api/conversation-retention/settings":                   accessTokenSessionRule,
+	"POST /api/conversation-retention/cleanup":                   accessTokenSessionRule,
+	"GET /api/conversation-retention/cleanup/:id":                accessTokenSessionRule,
 
 	// router/api-router.go: top level
 	"GET /api/models":                     accessTokenScopeRule("profile:read"),

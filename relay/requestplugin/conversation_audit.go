@@ -81,7 +81,8 @@ func inspectConversation(c *gin.Context) *relaytypes.NewAPIError {
 		body, err = storage.Bytes()
 	}
 	if err == nil {
-		patched, err = plugins.InspectConversation(c.Request.Context(), body, rules, audit, false)
+		lengths, _ := common.GetContextKeyType[map[string]int](c, constant.ContextKeyConversationInputLengths)
+		patched, err = plugins.InspectConversation(c.Request.Context(), body, rules, audit, false, lengths)
 	}
 	if err != nil {
 		audit.InspectionFailed = true
@@ -142,9 +143,10 @@ func InspectUpstreamConversation(c *gin.Context, req *http.Request, format relay
 	final := types.ConversationAudit{Mode: inspection.Mode}
 	var patched []byte
 	if err == nil {
-		patched, err = plugins.InspectConversation(c.Request.Context(), raw, inspection.rules, &final, inspection.replacedInput)
+		patched, err = plugins.InspectConversation(c.Request.Context(), raw, inspection.rules, &final, inspection.replacedInput, nil)
 	}
 	attempt.Findings, attempt.OmittedFindings = final.Findings, final.OmittedFindings
+	attempt.MatchedCategories = final.MatchedCategories
 	if err != nil {
 		if inspection.Mode == "audit" {
 			return attempt, nil
@@ -163,7 +165,7 @@ func InspectUpstreamConversation(c *gin.Context, req *http.Request, format relay
 		// A configured pattern can also match the replacement marker. Verify
 		// those exact bytes before recording that the final text is clear.
 		check := types.ConversationAudit{Mode: "audit"}
-		if _, err := plugins.InspectConversation(c.Request.Context(), patched, inspection.rules, &check, true); err != nil {
+		if _, err := plugins.InspectConversation(c.Request.Context(), patched, inspection.rules, &check, true, nil); err != nil {
 			return attempt, settle(c, Outcome{Failed: &Failure{Class: "inspection_failed"}})
 		}
 		if len(check.Findings) == 0 {

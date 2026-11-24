@@ -343,9 +343,11 @@ func SetApiRouter(router *gin.Engine) {
 		conversationRoute := apiRouter.Group("/conversation-retention", middleware.DisableCache(), middleware.AdminAuth())
 		{
 			conversationRoute.GET("/records", controller.ListConversationRecords)
+			conversationRoute.GET("/privacy-hits", controller.ListConversationPrivacyHits)
 			conversationRoute.GET("/models", controller.ListConversationModels)
 			conversationRoute.GET("/records/:id", controller.GetConversationRecord)
 			conversationRoute.GET("/sessions/:key/records", controller.ListConversationSession)
+			conversationRoute.GET("/sessions/:key/privacy-hits", controller.ListSessionPrivacyHits)
 			conversationRoute.GET("/settings", controller.GetConversationRetentionSettings)
 			conversationRoute.PUT("/settings", controller.UpdateConversationRetentionSettings)
 			conversationRoute.GET("/audit-settings", controller.GetConversationAuditSettings)

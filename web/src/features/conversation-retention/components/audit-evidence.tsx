@@ -26,7 +26,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { sensitiveDataCategories } from '@/lib/sensitive-data'
 
-import { auditModeLabels } from '../audit-policy'
+import { auditModeLabels, privacyActionLabels } from '../audit-policy'
 import type { AuditFinding, ConversationAudit } from '../types'
 
 const deliveryLabels = {
@@ -51,12 +51,6 @@ const sourceLabels = {
   developer: 'Developer message',
 }
 
-const findingActions = {
-  observed: 'Recorded only',
-  replaced: 'Value replaced',
-  blocked: 'Blocked before sending',
-}
-
 function AuditFindings(props: { findings?: AuditFinding[]; omitted?: number }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -78,7 +72,7 @@ function AuditFindings(props: { findings?: AuditFinding[]; omitted?: number }) {
               <span>× {formatNumber(finding.count, locale)}</span>
               {finding.action && (
                 <strong className='font-medium'>
-                  {t(findingActions[finding.action])}
+                  {t(privacyActionLabels[finding.action])}
                 </strong>
               )}
             </span>
@@ -100,17 +94,12 @@ export function AuditEvidence(props: { audit: ConversationAudit }) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const { mode, group, findings, attempts } = props.audit
   return (
-    <section aria-label={t('Sensitive data audit')}>
-      <DetailSection label={t('Sensitive data audit')}>
+    <section aria-label={t('Audit evidence')} className='mt-3'>
+      <DetailSection label={t('Audit evidence')}>
         <DetailRow label={t('User group')} value={group || '—'} />
         <DetailRow label={t('Mode')} value={t(auditModeLabels[mode])} />
         <fieldset className='min-w-0 space-y-1 border-t pt-1'>
           <legend className='text-xs font-medium'>{t('Input')}</legend>
-          {props.audit.inspection_failed && (
-            <p className='text-destructive text-xs' role='alert'>
-              {t('Inspection incomplete')}
-            </p>
-          )}
           {!props.audit.inspection_failed &&
             !findings?.length &&
             !props.audit.omitted_findings && (

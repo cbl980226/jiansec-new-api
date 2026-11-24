@@ -37,6 +37,8 @@ interface BadgeListCellProps {
   items: React.ReactNode[]
   max?: number
   tooltipClassName?: string
+  /** Measure the leading badges and reserve room for the overflow trigger. */
+  fitWidth?: boolean
   expandable?: boolean
   expandLabel?: string
 }
@@ -51,9 +53,13 @@ export function BadgeListCell({
   max = 2,
   tooltipClassName,
   expandable = false,
+  fitWidth = false,
   expandLabel,
 }: BadgeListCellProps) {
   const { t } = useTranslation()
+  if (fitWidth && expandable && items.length > 0) {
+    return <FittedBadgeList items={items} max={max} expandLabel={expandLabel} />
+  }
   if (items.length === 0) {
     return <span className='text-muted-foreground text-xs'>-</span>
   }
@@ -63,11 +69,13 @@ export function BadgeListCell({
   if (expandable && showTooltip) {
     return (
       <div className='flex min-w-0 items-center gap-1'>
-        <StatusBadgeList
-          items={items.slice(0, max)}
-          max={max}
-          renderItem={(item) => item}
-        />
+        {max > 0 && (
+          <StatusBadgeList
+            items={items.slice(0, max)}
+            max={max}
+            renderItem={(item) => item}
+          />
+        )}
         <Popover>
           <PopoverTrigger
             render={
@@ -112,5 +120,67 @@ export function BadgeListCell({
         )}
       </Tooltip>
     </TooltipProvider>
+  )
+}
+
+function FittedBadgeList(props: {
+  items: React.ReactNode[]
+  max: number
+  expandLabel?: string
+}) {
+  const host = React.useRef<HTMLDivElement>(null)
+  const measure = React.useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = React.useState(props.max)
+  React.useLayoutEffect(() => {
+    const container = host.current
+    const sample = measure.current
+    if (!container || !sample) return
+    const update = () => {
+      const available = container.clientWidth
+      if (!available) return
+      const widths = Array.from(
+        sample.children,
+        (child) => child.getBoundingClientRect().width
+      )
+      const triggerWidth = widths.pop() ?? 0
+      const gap = Number.parseFloat(getComputedStyle(sample).columnGap) || 0
+      let width = widths.reduce((total, current) => total + current, 0)
+      let count = widths.length
+      while (count > 0) {
+        const extra = count < props.items.length ? triggerWidth + gap : 0
+        if (width + gap * (count - 1) + extra <= available) break
+        width -= widths[--count]
+      }
+      setVisible(count)
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(container)
+    for (const item of sample.children) observer.observe(item)
+    return () => observer.disconnect()
+  }, [props.items, props.max])
+  return (
+    <div ref={host} className='relative min-w-0'>
+      <div
+        inert
+        aria-hidden='true'
+        className='pointer-events-none invisible absolute inset-0 overflow-hidden'
+      >
+        <div ref={measure} className='flex w-max items-center gap-1'>
+          {React.Children.map(props.items.slice(0, props.max), (item) => (
+            <span className='inline-flex'>{item}</span>
+          ))}
+          <Button variant='ghost' size='sm' className='h-6 px-1 tabular-nums'>
+            +{props.items.length}
+          </Button>
+        </div>
+      </div>
+      <BadgeListCell
+        expandable
+        items={props.items}
+        max={Math.min(props.max, visible)}
+        expandLabel={props.expandLabel}
+      />
+    </div>
   )
 }

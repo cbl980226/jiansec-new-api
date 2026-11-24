@@ -26,9 +26,14 @@ import { Button } from '@/components/ui/button'
 import { Markdown } from '@/components/ui/markdown'
 import { cn } from '@/lib/utils'
 
+import { privacyEvidenceKey } from '../audit-policy'
 import type { ConversationPart, ConversationRecord } from '../types'
+import { PrivacyText } from './privacy-text'
+
+const collapsedHeight = 176
 
 export function RetainedPart(props: {
+  category?: string | null
   part: ConversationPart
   record: ConversationRecord
   direction: 'input' | 'output'
@@ -36,7 +41,9 @@ export function RetainedPart(props: {
   const { t } = useTranslation()
   const id = useId()
   const [expanded, setExpanded] = useState(false)
-  const [showOriginal, setShowOriginal] = useState(false)
+  const [showOriginal, setShowOriginal] = useState(
+    Boolean(props.part.ranges?.length)
+  )
   const [overflows, setOverflows] = useState(
     () =>
       props.part.text.length > 1000 || props.part.text.split('\n').length > 8
@@ -45,7 +52,9 @@ export function RetainedPart(props: {
     if (!element) return
     const measure = () => {
       // The text itself keeps its natural height inside the clipped frame.
-      if (element.scrollHeight > 0) setOverflows(element.scrollHeight > 176)
+      if (element.scrollHeight > 0) {
+        setOverflows(element.scrollHeight > collapsedHeight)
+      }
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -75,13 +84,33 @@ export function RetainedPart(props: {
   const plainMessage = props.part.kind === 'text'
   const assistantReply = plainMessage && props.part.role === 'assistant'
   const canViewOriginal = assistantReply && Boolean(props.part.text)
-  const formatted = canViewOriginal && !showOriginal
+  const ranges = props.part.ranges
+  const highlighted = Boolean(
+    props.category &&
+    ranges?.some(
+      (range) =>
+        privacyEvidenceKey(props.part.role, range.category, range.rule) ===
+        props.category
+    )
+  )
+  const formatted = canViewOriginal && !showOriginal && !highlighted
+  const showEntirePart = expanded || highlighted
   const ContentTag = formatted ? 'div' : 'pre'
   const text =
     props.part.text ||
     (props.part.kind === 'media'
       ? t('Metadata unavailable')
       : t('No retained content'))
+  const plainText = ranges?.length ? (
+    <PrivacyText
+      role={props.part.role}
+      text={text}
+      ranges={ranges}
+      activeCategory={props.category}
+    />
+  ) : (
+    text
+  )
   let attribution = name
   if (assistantReply && props.direction === 'output') {
     attribution = props.record.model
@@ -132,14 +161,39 @@ export function RetainedPart(props: {
             {t('Media originals are not stored or loaded')}
           </p>
         )}
+        {props.part.ranges_truncated && (
+          <p className='text-muted-foreground text-xs'>
+            {t('Some privacy matches in this message are unmarked.')}
+          </p>
+        )}
         <CodeBlockFrame
           className='my-0 rounded-none border-0 bg-transparent shadow-none'
-          bodyMaxHeight={expanded ? undefined : '176px'}
-          bodyClassName={expanded ? undefined : 'overflow-hidden'}
+          bodyMaxHeight={showEntirePart ? undefined : `${collapsedHeight}px`}
+          bodyClassName={showEntirePart ? undefined : 'overflow-hidden'}
         >
           <ContentTag
             id={id}
             ref={measureContent}
+            onFocus={(event) => {
+              if (showEntirePart || formatted || !ranges?.length) return
+              const target = event.target
+              const textTop = event.currentTarget.getBoundingClientRect().top
+              if (
+                target.getBoundingClientRect().bottom >
+                textTop + collapsedHeight
+              ) {
+                setExpanded(true)
+                // Expansion moves the focused match into the full-length document.
+                requestAnimationFrame(() => {
+                  if (document.activeElement === target) {
+                    target.scrollIntoView?.({
+                      block: 'nearest',
+                      inline: 'nearest',
+                    })
+                  }
+                })
+              }
+            }}
             className={cn(
               'm-0 min-w-0 text-sm [overflow-wrap:anywhere]',
               !formatted && 'leading-[23px] whitespace-pre-wrap',
@@ -153,7 +207,7 @@ export function RetainedPart(props: {
                 {text}
               </Markdown>
             ) : (
-              text
+              plainText
             )}
           </ContentTag>
         </CodeBlockFrame>
@@ -164,10 +218,10 @@ export function RetainedPart(props: {
             variant='ghost'
             className='text-primary h-auto self-start rounded px-0 py-1 text-xs font-normal hover:bg-transparent'
             aria-controls={id}
-            aria-expanded={expanded}
+            aria-expanded={showEntirePart}
             onClick={() => setExpanded(!expanded)}
           >
-            {expanded ? t('Show less') : t('Show all')}
+            {showEntirePart ? t('Show less') : t('Show all')}
           </Button>
         )}
       </MessageContent>

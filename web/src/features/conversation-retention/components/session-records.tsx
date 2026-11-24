@@ -17,21 +17,30 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getSessionRecords } from '../api'
 import { RecordContent } from './record-content'
 
-export function SessionRecords(props: { conversationKey: string }) {
-  const { t } = useTranslation()
-  const [page, setPage] = useState(1)
+export function SessionRecords(props: {
+  conversationKey: string
+  page: number
+  onPageChange: (page: number) => void
+  target?: { record_id: number; ordinal: number }
+}) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const container = useRef<HTMLDivElement>(null)
+  const page = props.page
   const userId = useAuthStore((state) => state.auth.user?.id)
   const query = useQuery({
     queryKey: [
@@ -45,8 +54,18 @@ export function SessionRecords(props: { conversationKey: string }) {
     gcTime: 0,
     retry: false,
   })
+  useEffect(() => {
+    if (!props.target || !query.data) return
+    const target = container.current?.querySelector<HTMLElement>(
+      `article[data-record-id="${props.target.record_id}"]`
+    )
+    if (target) {
+      target.focus({ preventScroll: true })
+      target.scrollIntoView?.({ block: 'start' })
+    }
+  }, [props.target, query.data])
   return (
-    <div className='space-y-6'>
+    <div ref={container} className='space-y-6'>
       {query.isPending && <LoadingState />}
       {query.isError && (
         <ErrorState
@@ -60,7 +79,18 @@ export function SessionRecords(props: { conversationKey: string }) {
             <EmptyState title={t('No records')} />
           )}
           {query.data.items.map((record, index) => (
-            <article className='border-b pb-6 last:border-0' key={record.id}>
+            <article
+              className='focus-visible:ring-ring scroll-mt-4 border-b pb-6 outline-none last:border-0 focus-visible:ring-2'
+              key={record.id}
+              data-record-id={record.id}
+              tabIndex={-1}
+              aria-label={t('Call {{number}}', {
+                number: formatNumber(
+                  (page - 1) * query.data.page_size + index + 1,
+                  locale
+                ),
+              })}
+            >
               <RecordContent
                 record={record}
                 previous={query.data.items[index - 1]}
@@ -76,7 +106,7 @@ export function SessionRecords(props: { conversationKey: string }) {
           <Button
             variant='outline'
             disabled={page === 1 || query.isFetching}
-            onClick={() => setPage(page - 1)}
+            onClick={() => props.onPageChange(page - 1)}
           >
             {t('Previous')}
           </Button>
@@ -91,7 +121,7 @@ export function SessionRecords(props: { conversationKey: string }) {
               !query.data ||
               page * query.data.page_size >= query.data.total
             }
-            onClick={() => setPage(page + 1)}
+            onClick={() => props.onPageChange(page + 1)}
           >
             {t('Next')}
           </Button>

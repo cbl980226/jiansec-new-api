@@ -78,6 +78,74 @@ func (retentionReleasedOption) TableName() string { return "history_test_options
 func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
+			t.Run("privacy-index", func(t *testing.T) {
+				db := useSystemTaskMatrixDB(t, dialect)
+				ctx := context.Background()
+				require.NoError(t, db.AutoMigrate(&Option{}, &ConversationRecord{}, &ConversationBody{}))
+				t.Cleanup(func() {
+					require.NoError(t, db.Migrator().DropTable(&ConversationBody{}, &ConversationRecord{}, &Option{}))
+				})
+				// Raw legacy JSON intentionally has no precise ranges. Body expiry kept
+				// its audit envelope intact; an upgrade must also index those records.
+				legacy := ConversationRecord{ID: 1, UserID: 7, Username: "old-owner", Tool: "editor", SessionID: "session", CreatedAt: 40, BodyExpired: true}
+				live := ConversationRecord{UserID: 7, Username: "old-owner", Tool: "editor", SessionID: "session", CreatedAt: 41}
+				upstream := types.ConversationContent{
+					Input: []types.ConversationPart{{Role: "user", Kind: "text", Text: "Earliest retained question"}},
+					Audit: &types.ConversationAudit{Mode: "replace", Attempts: []types.ConversationAuditAttempt{
+						{Findings: []types.ConversationAuditFinding{{Category: "ipv6", Action: "replaced", Count: 1}}},
+						{Findings: []types.ConversationAuditFinding{{Category: "ipv4", Action: "blocked", Count: 1}}, MatchedCategories: []string{"ipv4", "phone"}, OmittedFindings: 1},
+					}},
+				}
+				// Supply the same reliable identity as the normal writer without
+				// introducing a test dependency on the identity hash algorithm.
+				live.ID = 2
+				require.NoError(t, CreateConversationRecord(&live, upstream))
+				legacy.ConversationKey = live.ConversationKey
+				require.NoError(t, db.Create(&legacy).Error)
+				require.NoError(t, db.Create(&ConversationBody{RecordID: legacy.ID, Content: `{"audit":{"mode":"audit","findings":[{"category":"email","action":"observed","count":1}]},"input":[],"output":[]}`}).Error)
+				noEvidence := live
+				noEvidence.ID, noEvidence.CreatedAt = 3, 41
+				require.NoError(t, CreateConversationRecord(&noEvidence, types.ConversationContent{}))
+				for range 2 {
+					require.NoError(t, migrateConversationRetention(db))
+				}
+				hits, total, err := ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{Username: "old-owner"}, 0, 10)
+				require.NoError(t, err)
+				require.EqualValues(t, 2, total)
+				require.Len(t, hits, 2)
+				for _, hit := range hits {
+					assert.Equal(t, "Earliest retained question", hit.Title)
+					assert.EqualValues(t, 3, hit.RequestCount)
+				}
+				assert.Equal(t, live.ID, hits[0].ID)
+				assert.Equal(t, []string{"phone", "ip"}, hits[0].Categories)
+				assert.Equal(t, "mixed", hits[0].Action)
+				assert.Equal(t, legacy.ID, hits[1].ID)
+				assert.Equal(t, []string{"email"}, hits[1].Categories)
+				assert.Equal(t, "observed", hits[1].Action)
+				anchors, err := ListSessionPrivacyHits(ctx, live.ConversationKey)
+				require.NoError(t, err)
+				assert.Equal(t, []ConversationPrivacyHitLocation{{RecordID: legacy.ID, Ordinal: 1}, {RecordID: live.ID, Ordinal: 2}}, anchors)
+				hits, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{Mode: "replace", Category: "phone", StartTimestamp: 41, EndTimestamp: 41}, 0, 1)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, total)
+				require.Len(t, hits, 1)
+				assert.Equal(t, live.ID, hits[0].ID)
+				_, err = ExpireConversationBodiesBatch(ctx, 50, 10)
+				require.NoError(t, err)
+				hits, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{}, 1, 1)
+				require.NoError(t, err)
+				require.EqualValues(t, 2, total)
+				require.Len(t, hits, 1)
+				assert.Equal(t, legacy.ID, hits[0].ID)
+				assert.Empty(t, hits[0].Title)
+				deleted, err := (ConversationCleanup{Scope: CleanupSelectedConversations, RecordIDs: []int64{live.ID}, MaxRecordID: 3}).DeleteBatch(ctx, 10)
+				require.NoError(t, err)
+				require.EqualValues(t, 3, deleted)
+				_, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{}, 0, 10)
+				require.NoError(t, err)
+				assert.Zero(t, total)
+			})
 			t.Run("manual-cleanup", func(t *testing.T) {
 				db := useSystemTaskMatrixDB(t, dialect)
 				require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))

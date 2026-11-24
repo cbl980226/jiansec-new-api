@@ -82,8 +82,15 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 	if content == nil {
 		content = m["parts"]
 	}
+	// Only original Chat inputs use a JSON pointer as their key. Other
+	// protocols and streaming outputs keep their existing accumulation keys.
+	chatInput := strings.HasPrefix(key, "/messages/")
 	if s, ok := content.(string); ok {
-		d.text(role, kind, key+":0", s, name, callID, priority, appendText)
+		contentKey := key + ":0"
+		if chatInput {
+			contentKey = key + "/content"
+		}
+		d.text(role, kind, contentKey, s, name, callID, priority, appendText)
 	}
 	for i, item := range array(content) {
 		part := object(item)
@@ -115,6 +122,8 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 				text := str(part["text"])
 				if text == "" {
 					text = str(part["refusal"])
+				} else if chatInput {
+					partKey = fmt.Sprintf("%s/content/%d/text", key, i)
 				}
 				d.text(role, kind, partKey, text, name, callID, priority, appendText)
 			}
@@ -225,8 +234,12 @@ func (r *Capture) input(body map[string]any) {
 			r.in.newUserMessage()
 			r.in.text("user", "text", "", s, "", "", 0, false)
 		}
-		for _, m := range array(body[key]) {
-			r.in.message(m, "", false, false)
+		for i, m := range array(body[key]) {
+			messageKey := ""
+			if key == "messages" && r.record.Protocol == "openai" {
+				messageKey = fmt.Sprintf("/messages/%d", i)
+			}
+			r.in.message(m, messageKey, false, false)
 		}
 	}
 	if v := body["prompt"]; v != nil {

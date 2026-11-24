@@ -112,10 +112,11 @@ func (d *direction) put(key string, part types.ConversationPart, priority int, a
 		d.truncated = true
 	}
 }
-func (d *direction) content() []types.ConversationPart {
+func (d *direction) content(inputRanges map[string]types.ConversationPartRanges) []types.ConversationPart {
 	out := make([]types.ConversationPart, len(d.parts))
 	for i, p := range d.parts {
 		out[i] = p.ConversationPart
+		out[i].ConversationPartRanges = inputRanges[p.key]
 	}
 	return out
 }

@@ -145,7 +145,14 @@ export function useConversationCleanup() {
 
   useEffect(() => {
     if (task?.status === 'succeeded') {
-      for (const resource of ['records', 'models', 'record', 'session']) {
+      for (const resource of [
+        'records',
+        'models',
+        'record',
+        'session',
+        'privacy-hits',
+        'session-privacy-hits',
+      ]) {
         void client.resetQueries({
           queryKey: ['conversation-retention', userId, resource],
         })

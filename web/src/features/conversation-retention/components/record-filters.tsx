@@ -28,13 +28,16 @@ import {
   LogsFilterInput,
   LogsFilterToolbar,
 } from '@/features/usage-logs/components/logs-filter-toolbar'
+import { sensitiveDataCategories } from '@/lib/sensitive-data'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getModels } from '../api'
+import { auditModeLabels } from '../audit-policy'
 import type { ConversationFilters, ConversationSummary } from '../types'
 
-export function RecordFilters(props: {
-  table: Table<ConversationSummary>
+export function RecordFilters<T extends ConversationSummary>(props: {
+  privacyHits: boolean
+  table: Table<T>
   filters: Omit<ConversationFilters, 'p' | 'page_size'>
   onChange: (patch: Partial<ConversationFilters>) => void
   onReset: () => void
@@ -46,6 +49,7 @@ export function RecordFilters(props: {
   const models = useQuery({
     queryKey: ['conversation-retention', userId, 'models'],
     queryFn: getModels,
+    enabled: !props.privacyHits,
     retry: false,
   })
   const modelOptions = (models.data ?? []).map((model) => ({
@@ -86,7 +90,52 @@ export function RecordFilters(props: {
       />
     </LogsFilterField>
   )
-  const fields = (
+  const fields = props.privacyHits ? (
+    <>
+      <LogsFilterField>
+        <LogsFilterInput
+          aria-label={t('Username')}
+          placeholder={t('Username')}
+          value={props.filters.username ?? ''}
+          onKeyDown={handleKeyDown}
+          onChange={(event) =>
+            props.onChange({ username: event.target.value || undefined })
+          }
+        />
+      </LogsFilterField>
+      <LogsFilterField>
+        <Combobox
+          aria-label={t('Privacy category')}
+          placeholder={t('Privacy category')}
+          className='h-8 min-w-0 text-sm'
+          options={Object.entries({
+            ...sensitiveDataCategories,
+            ip: 'IP address',
+          })
+            .filter(([key]) => key !== 'ipv4' && key !== 'ipv6')
+            .map(([value, label]) => ({ value, label: t(label) }))}
+          value={props.filters.category ?? ''}
+          onValueChange={(value) =>
+            props.onChange({ category: value || undefined })
+          }
+        />
+      </LogsFilterField>
+      <LogsFilterField>
+        <Combobox
+          aria-label={t('Policy mode')}
+          placeholder={t('Policy mode')}
+          className='h-8 min-w-0 text-sm'
+          options={Object.entries(auditModeLabels)
+            .filter(([key]) => key !== 'off')
+            .map(([value, label]) => ({ value, label: t(label) }))}
+          value={props.filters.mode ?? ''}
+          onValueChange={(value) =>
+            props.onChange({ mode: value || undefined })
+          }
+        />
+      </LogsFilterField>
+    </>
+  ) : (
     <>
       <LogsFilterField>
         <LogsFilterInput
@@ -137,6 +186,9 @@ export function RecordFilters(props: {
     props.filters.user_id,
     props.filters.model,
     props.filters.tool,
+    props.filters.username,
+    props.filters.category,
+    props.filters.mode,
   ].filter(Boolean).length
   return (
     <LogsFilterToolbar

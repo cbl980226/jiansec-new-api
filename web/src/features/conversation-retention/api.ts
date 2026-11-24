@@ -34,6 +34,7 @@ import type {
   ConversationDetail,
   ConversationFilters,
   ConversationPage,
+  PrivacyHit,
 } from './types'
 
 const base = '/api/conversation-retention'
@@ -52,10 +53,18 @@ export const getRecords = (filters: ConversationFilters) =>
 export const getModels = () => read<string[]>('/models')
 export const getRecord = (id: number) =>
   read<ConversationDetail>(`/records/${id}`)
+export const getPrivacyHits = (filters: ConversationFilters) =>
+  read<ConversationPage<PrivacyHit>>('/privacy-hits', filters)
+export const getSessionPrivacyHits = (key: string) =>
+  read<{ record_id: number; ordinal: number }[]>(
+    `/sessions/${encodeURIComponent(key)}/privacy-hits`
+  )
+export const conversationSessionPageSize = 20
+
 export const getSessionRecords = (key: string, page: number) =>
   read<ConversationPage<ConversationDetail>>(
     `/sessions/${encodeURIComponent(key)}/records`,
-    { p: page, page_size: 20 }
+    { p: page, page_size: conversationSessionPageSize }
   )
 export const getAuditSettings = () => read<AuditSettings>('/audit-settings')
 

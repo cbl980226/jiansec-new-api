@@ -23,20 +23,26 @@ func isServerIPv6(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Valu
 
 // InspectConversation returns matches in the original chat message fields and
 // applies individual string replacements without re-encoding other JSON values.
-func InspectConversation(ctx context.Context, body []byte, rules []map[string]string, audit *types.ConversationAudit, checkMaskedText bool) ([]byte, error) {
+func InspectConversation(ctx context.Context, body []byte, rules []map[string]string, audit *types.ConversationAudit, checkMaskedText bool, retainedInputLengths map[string]int) ([]byte, error) {
 	var result struct {
-		Findings []types.ConversationAuditFinding `json:"findings"`
-		Omitted  int                              `json:"omitted"`
-		Changes  []struct {
+		Findings          []types.ConversationAuditFinding        `json:"findings"`
+		MatchedCategories []string                                `json:"matchedCategories"`
+		Omitted           int                                     `json:"omitted"`
+		InputRanges       map[string]types.ConversationPartRanges `json:"inputRanges"`
+		Changes           []struct {
 			Path string `json:"path"`
 			Text string `json:"text"`
 		} `json:"changes"`
 	}
-	err := conversationDetector.CallInto(ctx, &result, "inspectConversation", jsplugin.RawJSON(body), rules, audit.Mode == "replace", checkMaskedText, moejs.NativeFunc(isServerIPv6))
+	err := conversationDetector.CallInto(ctx, &result, "inspectConversation", jsplugin.RawJSON(body), rules, audit.Mode == "replace", checkMaskedText, moejs.NativeFunc(isServerIPv6), retainedInputLengths)
 	if err != nil {
 		return nil, err
 	}
 	audit.Findings, audit.OmittedFindings = result.Findings, result.Omitted
+	audit.MatchedCategories = result.MatchedCategories
+	if len(result.InputRanges) > 0 {
+		audit.InputRanges = result.InputRanges
+	}
 	for i := range audit.Findings {
 		audit.Findings[i].Action = "observed"
 	}

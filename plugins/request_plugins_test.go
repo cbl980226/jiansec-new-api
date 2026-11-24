@@ -16,10 +16,12 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
+	"github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -136,6 +138,54 @@ func TestRequestFilterPlugin(t *testing.T) {
 			jsplugin.TransformRequest{Body: json.RawMessage(`{"prompt": "blocked words"}`)})
 		assert.Equal(t, "reject", result.Action)
 		assert.Equal(t, "rule-2", result.RuleID)
+	})
+}
+
+func TestConversationInputHighlightRanges(t *testing.T) {
+	const body = `{"messages":[{"role":"user","content":[{"type":"text","text":"😀 联系：team@example.test，密码：“A42demo!”"}]}]}`
+	const path = "/messages/0/content/0/text"
+	rules := []map[string]string{{"id": "team-label", "category": "custom", "pattern": "team"}}
+	for _, mode := range []string{"audit", "block", "replace"} {
+		t.Run(mode, func(t *testing.T) {
+			audit := &types.ConversationAudit{Mode: mode}
+			_, err := plugins.InspectConversation(t.Context(), []byte(body), rules, audit, false, map[string]int{path: 36})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []types.ConversationRange{
+				{Start: 6, End: 23, Category: "email", Rule: "email"},
+				{Start: 6, End: 10, Category: "custom", Rule: "team-label"},
+				{Start: 28, End: 36, Category: "password", Rule: "password"},
+			}, audit.InputRanges[path].Ranges)
+		})
+	}
+
+	t.Run("range budget leaves all matches protected", func(t *testing.T) {
+		const credential = "Bearer abc123DEF456ghi789JKL0 "
+		toolText := strings.Repeat(credential, 128)
+		body := fmt.Appendf(nil, `{"messages":[{"role":"tool","content":%q},{"role":"function","content":%q},{"role":"user","content":%q},{"role":"user","content":%q}]}`,
+			toolText, toolText, strings.Repeat(credential, 255), strings.Repeat(credential, 2))
+		audit := &types.ConversationAudit{Mode: "replace"}
+		patched, err := plugins.InspectConversation(t.Context(), body, []map[string]string{}, audit, false, map[string]int{
+			"/messages/2/content": len(credential) * 255, "/messages/3/content": len(credential) * 2,
+		})
+		require.NoError(t, err)
+		require.Len(t, audit.Findings, 4)
+		for i := range 2 {
+			assert.Equal(t, 128, audit.Findings[i].Count)
+			assert.Equal(t, strings.Repeat("Bearer [REDACTED] ", 128), gjson.GetBytes(patched, fmt.Sprintf("messages.%d.content", i)).String())
+			assert.Empty(t, audit.InputRanges[fmt.Sprintf("/messages/%d/content", i)])
+		}
+		assert.Equal(t, 255, audit.Findings[2].Count)
+		assert.Equal(t, 2, audit.Findings[3].Count)
+		assert.Len(t, audit.InputRanges["/messages/2/content"].Ranges, 255)
+		assert.Equal(t, []types.ConversationRange{{Start: 7, End: 29, Category: "api_key", Rule: "api_key"}}, audit.InputRanges["/messages/3/content"].Ranges)
+		assert.True(t, audit.InputRanges["/messages/3/content"].RangesTruncated)
+		assert.Equal(t, strings.Repeat("Bearer [REDACTED] ", 2), gjson.GetBytes(patched, "messages.3.content").String())
+
+		attempt := &types.ConversationAudit{Mode: "audit"}
+		_, err = plugins.InspectConversation(t.Context(), body, []map[string]string{}, attempt, false, nil)
+		require.NoError(t, err)
+		assert.Equal(t, audit.Findings, attempt.Findings)
+		assert.Nil(t, attempt.InputRanges)
 	})
 }
 

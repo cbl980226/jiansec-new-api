@@ -125,6 +125,69 @@ function renderViewer(
   )
 }
 
+it('lists only matching requests and opens the selected privacy hit', async () => {
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url.endsWith('/records/18')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...basicRecord,
+            id: 18,
+            input: [
+              { role: 'user', kind: 'text', text: 'Matched request body' },
+            ],
+          },
+        },
+      }
+    }
+    if (url.endsWith('/privacy-hits')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              {
+                ...basicRecord,
+                id: 18,
+                title: 'Shared session title',
+                request_count: 8,
+                models: [],
+                conversation_key: 'shared',
+                session_id: 'demo',
+                mode: 'audit',
+                action: 'observed',
+                categories: ['email', 'ip', 'phone'],
+              },
+            ],
+            total: 1,
+          },
+        },
+      }
+    }
+    return {
+      data: {
+        success: true,
+        data: url.endsWith('/models') ? [] : { items: [], total: 0 },
+      },
+    }
+  })
+  renderViewer()
+  await userEvent.click(screen.getByRole('tab', { name: 'Privacy hits' }))
+  const row = await screen.findByRole('row', { name: /Shared session title/ })
+  expect(within(row).getByText('8 calls')).toBeInTheDocument()
+  expect(within(row).getByText('alice')).toBeInTheDocument()
+  await userEvent.click(
+    within(row).getByRole('button', { name: 'Show all tags' })
+  )
+  expect(await screen.findByText('Phone number')).toBeInTheDocument()
+  expect(get).not.toHaveBeenCalledWith('/api/conversation-retention/records/18')
+  await userEvent.keyboard('{Escape}')
+  fireEvent.click(row)
+  expect(await screen.findByText('Matched request body')).toBeInTheDocument()
+  expect(get).toHaveBeenCalledWith('/api/conversation-retention/records/18')
+})
+
 it('refuses ordinary users without requesting any conversation records', () => {
   const get = vi.spyOn(api, 'get')
   renderViewer(1)
@@ -192,16 +255,30 @@ it('shows the matching input fields and actual upstream attempts for an audited 
   renderViewer()
   await userEvent.click(await screen.findByRole('button', { name: 'Details' }))
 
-  const evidence = within(
+  const summary = within(
     await screen.findByRole('region', { name: 'Sensitive data audit' })
+  )
+  const result = within(summary.getByRole('region', { name: 'Audit result' }))
+  expect(result.getByText('Delivery could not be confirmed.')).toBeVisible()
+  expect(
+    result.getByText('The request was sent to the model provider.')
+  ).toBeVisible()
+  expect(summary.getByText('Matches in user messages (1)')).toBeVisible()
+  expect(summary.getByText('Matches in tool results (2)')).toBeVisible()
+  expect(screen.queryByText('primary.example')).not.toBeInTheDocument()
+  await userEvent.click(
+    screen.getByRole('button', { name: /Request information/ })
+  )
+  const evidence = within(
+    await screen.findByRole('region', { name: 'Audit evidence' })
   )
   expect(evidence.getByText('engineering')).toBeVisible()
   expect(evidence.getByText('Replace before sending')).toBeVisible()
-  expect(evidence.getByText('Phone number')).toBeVisible()
+  expect(evidence.getAllByText('Phone number').length).toBeGreaterThan(0)
   expect(evidence.getAllByText('Value replaced')).toHaveLength(2)
   expect(evidence.getByText('User message')).toBeVisible()
   expect(evidence.getByText('messages[0].content')).toBeVisible()
-  expect(evidence.getByText('Client report')).toBeVisible()
+  expect(evidence.getAllByText('Client report').length).toBeGreaterThan(0)
   expect(evidence.getByText('Tool result')).toBeVisible()
   expect(evidence.getByText('messages[2].content')).toBeVisible()
   expect(evidence.getByText('primary.example')).toBeVisible()
@@ -220,7 +297,7 @@ it('shows the matching input fields and actual upstream attempts for an audited 
   expect(evidence.getByText('backup.example')).toBeVisible()
   expect(evidence.getByText('Sent to upstream')).toBeVisible()
   expect(
-    evidence.getByText('No sensitive data detected in outbound content')
+    evidence.getAllByText('No sensitive data detected in outbound content')[0]
   ).toBeVisible()
 })
 
@@ -1651,6 +1728,488 @@ it('selects a model with Enter without searching and accepts a manually entered 
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith('/api/conversation-retention/records', {
       params: { p: 1, page_size: 20, model: 'retired-model' },
+    })
+  )
+})
+
+it('highlights only the recorded ranges in the current call while its category is hovered or focused', async () => {
+  const record = {
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text' as const,
+        text: '🌱 alice@example.org and alice@example.org',
+        truncated: false,
+        ranges: [
+          { start: 8, end: 20, category: 'email', rule: 'domain' },
+          { start: 3, end: 11, category: 'email', rule: 'account' },
+          { start: 3, end: 8, category: 'custom', rule: 'Account ID' },
+        ],
+      },
+    ],
+    audit: {
+      mode: 'audit' as const,
+      group: 'staff',
+      findings: [
+        {
+          category: 'email',
+          rule: 'domain',
+          path: '/messages/0/content',
+          role: 'user' as const,
+          count: 1,
+        },
+        {
+          category: 'email',
+          rule: 'account',
+          path: '/messages/0/content',
+          role: 'user' as const,
+          count: 1,
+        },
+        {
+          category: 'custom',
+          rule: 'Account ID',
+          path: '/messages/0/content',
+          role: 'user' as const,
+          count: 1,
+        },
+      ],
+      attempts: [],
+    },
+  }
+  mockRecordReads(record)
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const dialog = await screen.findByRole('dialog')
+  const email = await within(dialog).findByRole('button', {
+    name: 'Email address',
+  })
+  const body = within(dialog).getByText(/🌱/)
+  const highlighted = () =>
+    [...body.querySelectorAll('mark')].map((mark) => mark.textContent).join('')
+  expect(highlighted()).toBe('')
+  await user.hover(email)
+  expect(highlighted()).toBe('alice@example.org')
+  expect(body).toHaveTextContent('🌱 alice@example.org and alice@example.org')
+  await user.unhover(email)
+  expect(body.querySelector('mark')).toBeNull()
+  act(() => email.focus())
+  expect(highlighted()).toBe('alice@example.org')
+  await user.tab()
+  expect(
+    within(dialog).getByRole('button', { name: /Account ID/ })
+  ).toHaveFocus()
+  expect(highlighted()).toBe('alice')
+  act(() => within(dialog).getByRole('button', { name: 'Close' }).focus())
+  expect(highlighted()).toBe('')
+})
+
+it('opens the second matching call across pages and retains the neighboring nonmatching calls', async () => {
+  const key = 'audit-session'
+  const records = Array.from({ length: 23 }, (_, index) => ({
+    ...basicRecord,
+    id: 300 + index,
+    request_id: `request-${index + 1}`,
+    conversation_key: key,
+    session_id: 'real-session',
+  }))
+  const hits = [3, 22].map((ordinal) => ({
+    ordinal,
+    record_id: records[ordinal - 1].id,
+  }))
+  vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    let data: unknown
+    if (url.endsWith('/models')) data = []
+    else if (url.endsWith('/privacy-hits')) data = hits
+    else if (url.includes('/sessions/')) {
+      const p = Number((config?.params as { p?: number } | undefined)?.p ?? 1)
+      data = {
+        items: records.slice((p - 1) * 20, p * 20),
+        total: records.length,
+        p,
+        page_size: 20,
+      }
+    } else {
+      data = {
+        items: [
+          {
+            ...records[22],
+            title: 'Status report',
+            models: [],
+            request_count: records.length,
+          },
+        ],
+        total: 1,
+        p: 1,
+        page_size: 20,
+      }
+    }
+    return { data: { success: true, data } }
+  })
+  renderViewer()
+  await userEvent.click(await screen.findByRole('button', { name: 'Details' }))
+  const dialog = within(
+    await screen.findByRole('dialog', { name: 'Status report' })
+  )
+  const hitsNav = within(
+    await dialog.findByRole('navigation', { name: 'Privacy hits' })
+  )
+  expect(await dialog.findByText('Call 1')).toBeVisible()
+  expect(hitsNav.getByRole('button', { name: 'Call 3' })).toBeVisible()
+  await userEvent.click(hitsNav.getByRole('button', { name: 'Call 22' }))
+  const target = await dialog.findByRole('article', { name: 'Call 22' })
+  await waitFor(() => expect(target).toHaveFocus())
+  expect(dialog.getByText('Call 21')).toBeVisible()
+  expect(dialog.getByText('Call 23')).toBeVisible()
+  await userEvent.click(hitsNav.getByRole('button', { name: 'Call 3' }))
+  await waitFor(() =>
+    expect(dialog.getByRole('article', { name: 'Call 3' })).toHaveFocus()
+  )
+})
+
+it('restricts category highlighting to retained evidence from the same source and call', async () => {
+  const record = {
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text' as const,
+        text: 'u@site.test',
+        truncated: false,
+        ranges: [{ start: 0, end: 11, category: 'email' }],
+      },
+      {
+        role: 'assistant',
+        kind: 'text' as const,
+        text: 'a@site.test',
+        truncated: false,
+        ranges: [{ start: 0, end: 11, category: 'email' }],
+      },
+    ],
+    audit: {
+      mode: 'audit' as const,
+      group: 'staff',
+      findings: (['user', 'assistant', 'tool'] as const).map((role, index) => ({
+        role,
+        category: 'email',
+        rule: 'email',
+        path: `/messages/${index}/content`,
+        count: 1,
+      })),
+      attempts: [],
+    },
+  }
+  mockRecordReads(record)
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  const summary = within(
+    await dialog.findByRole('region', { name: 'Sensitive data audit' })
+  )
+  const emails = summary.getAllByRole('button', { name: 'Email address' })
+  expect(emails).toHaveLength(2)
+  const input = dialog.getByRole('region', { name: 'Input' })
+  expect(within(input).getByText('a@site.test')).toBeVisible()
+  await user.hover(emails[0])
+  expect(
+    [...input.querySelectorAll('mark')].map((mark) => mark.textContent)
+  ).toEqual(['u@site.test'])
+  await user.unhover(emails[0])
+  act(() => emails[1].focus())
+  expect(
+    [...input.querySelectorAll('mark')].map((mark) => mark.textContent)
+  ).toEqual(['a@site.test'])
+})
+
+it('keeps categories from omitted findings visible at the stage that matched them', async () => {
+  mockRecordReads({
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text',
+        truncated: false,
+        text: '198.51.100.27',
+        ranges: [{ start: 0, end: 13, category: 'ipv4', rule: 'ipv4' }],
+      },
+    ],
+    audit: {
+      mode: 'audit',
+      group: 'staff',
+      matched_categories: ['email', 'ipv4'],
+      omitted_findings: 1,
+      findings: [
+        {
+          category: 'email',
+          rule: 'email',
+          role: 'user',
+          path: '/messages/0/content',
+          count: 1,
+          action: 'observed',
+        },
+      ],
+      attempts: [
+        {
+          outcome: 'sent',
+          content_status: 'matched',
+          omitted_findings: 1,
+          matched_categories: ['password'],
+        },
+      ],
+    },
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const summary = within(
+    await screen.findByRole('region', { name: 'Sensitive data audit' })
+  )
+  const input = await screen.findByRole('region', { name: 'Input' })
+  await user.hover(summary.getByRole('button', { name: 'IP address' }))
+  expect(input.querySelector('mark')).toHaveTextContent('198.51.100.27')
+  expect(
+    within(summary.getByRole('region', { name: 'Audit result' })).getByText(
+      'Password'
+    )
+  ).toBeVisible()
+  expect(
+    summary.queryByRole('button', { name: 'Password' })
+  ).not.toBeInTheDocument()
+})
+
+it('links each omitted rule and source to its retained original match', async () => {
+  mockRecordReads({
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text',
+        truncated: false,
+        text: 'RPT USR',
+        ranges: [
+          { start: 0, end: 3, category: 'custom', rule: 'Report' },
+          { start: 4, end: 7, category: 'custom', rule: 'Ticket' },
+        ],
+      },
+      {
+        role: 'assistant',
+        kind: 'text',
+        truncated: false,
+        text: 'BOT',
+        ranges: [{ start: 0, end: 3, category: 'custom', rule: 'Ticket' }],
+      },
+    ],
+    audit: {
+      mode: 'audit',
+      group: 'staff',
+      matched_categories: ['custom'],
+      omitted_findings: 2,
+      findings: [
+        {
+          category: 'custom',
+          rule: 'Report',
+          role: 'user',
+          path: '/messages/0/content',
+          count: 1,
+          action: 'observed',
+        },
+      ],
+      attempts: [],
+    },
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const summary = within(
+    await screen.findByRole('region', { name: 'Sensitive data audit' })
+  )
+  const input = await screen.findByRole('region', { name: 'Input' })
+  const userMatches = within(
+    summary.getByRole('group', { name: 'User message' })
+  )
+  const requestMatches = within(summary.getByRole('group', { name: 'Input' }))
+  await user.hover(userMatches.getByRole('button', { name: /Ticket/ }))
+  expect(
+    [...input.querySelectorAll('mark')].map((mark) => mark.textContent)
+  ).toEqual(['USR'])
+  await user.unhover(userMatches.getByRole('button', { name: /Ticket/ }))
+  act(() => requestMatches.getByRole('button', { name: /Ticket/ }).focus())
+  expect(
+    [...input.querySelectorAll('mark')].map((mark) => mark.textContent)
+  ).toEqual(['BOT'])
+})
+
+it('identifies the message whose privacy highlights are incomplete', async () => {
+  mockRecordReads({
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text',
+        text: 'Contact a@example.test or b@example.test',
+        truncated: false,
+        ranges: [{ start: 8, end: 22, category: 'email', rule: 'email' }],
+        ranges_truncated: true,
+      },
+      { role: 'user', kind: 'text', text: 'All clear', truncated: false },
+    ],
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const input = within(await screen.findByRole('region', { name: 'Input' }))
+  expect(
+    input.getAllByText('Some privacy matches in this message are unmarked.')
+  ).toHaveLength(1)
+  expect(input.getByText('a@example.test')).toBeVisible()
+  expect(input.getByText('All clear')).toBeVisible()
+})
+
+it('shows only the matching categories when an original value is hovered or focused', async () => {
+  const ranges = [
+    { start: 0, end: 5, category: 'api_key', rule: 'api_key' },
+    { start: 3, end: 5, category: 'custom', rule: 'Ticket code' },
+    { start: 7, end: 21, category: 'email', rule: 'email' },
+    { start: 23, end: 28, category: 'api_key', rule: 'api_key' },
+  ]
+  mockRecordReads({
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text',
+        text: 'QA-42; a@example.test; QB-17',
+        truncated: false,
+        ranges,
+      },
+    ],
+    audit: {
+      mode: 'audit',
+      group: 'staff',
+      findings: [
+        { category: 'api_key', rule: 'api_key', count: 2 },
+        { category: 'custom', rule: 'Ticket code', count: 1 },
+        { category: 'email', rule: 'email', count: 1 },
+      ].map((finding) => ({
+        ...finding,
+        path: '/messages/0/content',
+        role: 'user',
+      })),
+      attempts: [],
+    },
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  const input = await dialog.findByRole('region', { name: 'Input' })
+  const shared = within(input).getByText('42', { exact: true })
+  expect(shared).toHaveClass('rounded-none', 'border', 'border-dashed')
+  const highlighted = () =>
+    [...input.querySelectorAll('mark')].map((mark) => mark.textContent).join('')
+
+  await user.hover(shared)
+  const overlap = await screen.findByRole('tooltip')
+  expect(overlap).toHaveTextContent('API key')
+  expect(overlap).toHaveTextContent('Ticket code')
+  expect(overlap).not.toHaveTextContent('Email address')
+  expect(highlighted()).toBe('42')
+  await user.unhover(shared)
+  await waitFor(() =>
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+  )
+  expect(highlighted()).toBe('')
+
+  const email = within(input)
+    .getByText('a@example.test')
+    .closest<HTMLElement>('button, [tabindex="0"]')
+  expect(email).toBeInTheDocument()
+  act(() => email?.focus())
+  const single = await screen.findByRole('tooltip')
+  expect(single).toHaveTextContent('Email address')
+  expect(single).not.toHaveTextContent(/Ticket code|API key/)
+  expect(highlighted()).toBe('a@example.test')
+  act(() => dialog.getByRole('button', { name: 'Close' }).focus())
+  await waitFor(() =>
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+  )
+
+  const summary = dialog.getByRole('region', { name: 'Sensitive data audit' })
+  await user.hover(within(summary).getByRole('button', { name: 'API key' }))
+  expect(highlighted()).toBe('QA-42QB-17')
+})
+
+it('reveals a focused original match below the folded preview and shows its rule', async () => {
+  const first = 'qa@example.test'
+  const last = 'CASE-77'
+  const text = [first, ...Array(9).fill('Retained line.'), last].join('\n')
+  mockRecordReads({
+    ...basicRecord,
+    input: [
+      {
+        role: 'user',
+        kind: 'text',
+        text,
+        truncated: false,
+        ranges: [
+          { start: 0, end: first.length, category: 'email' },
+          {
+            start: text.indexOf(last),
+            end: text.length,
+            category: 'custom',
+            rule: 'Incident code',
+          },
+        ],
+      },
+    ],
+    audit: {
+      mode: 'audit',
+      group: 'staff',
+      findings: [
+        { category: 'email', rule: 'email' },
+        { category: 'custom', rule: 'Incident code' },
+      ].map((finding) => ({
+        ...finding,
+        path: '/messages/0/content',
+        role: 'user',
+        count: 1,
+      })),
+      attempts: [],
+    },
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  const input = within(await dialog.findByRole('region', { name: 'Input' }))
+  const preview = input.getByText(/Retained line\./)
+  const visible = input.getByText(first)
+  const clipped = input.getByText(last)
+  const scrollIntoView = vi.fn()
+  Object.defineProperty(clipped, 'scrollIntoView', { value: scrollIntoView })
+  const expand = input.getByRole('button', { name: 'Show all' })
+  vi.spyOn(preview, 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(0, 0, 600, 310)
+  )
+  vi.spyOn(visible, 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(0, 0, 100, 20)
+  )
+  vi.spyOn(clipped, 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(0, 290, 80, 20)
+  )
+
+  act(() => visible.focus())
+  expect(expand).toHaveAttribute('aria-expanded', 'false')
+  await user.tab()
+  expect(clipped).toHaveFocus()
+  expect(expand).toHaveAttribute('aria-expanded', 'true')
+  expect(await screen.findByRole('tooltip')).toHaveTextContent('Incident code')
+  await waitFor(() =>
+    expect(scrollIntoView).toHaveBeenCalledWith({
+      block: 'nearest',
+      inline: 'nearest',
     })
   )
 })

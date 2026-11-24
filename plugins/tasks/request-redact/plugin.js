@@ -417,6 +417,8 @@ export function validateConfig(config) {
 
 const AUDIT_MASK = "[REDACTED]";
 const AUDIT_CATEGORIES = [...DEFAULT_CATEGORIES, "ipv4"];
+const MAX_AUDIT_FINDINGS = 64;
+const MAX_INPUT_RANGES = 256;
 
 // Scan the value separately so the label, separator and quotes stay in the
 // message. A quoted YAML key may still introduce an unquoted string.
@@ -483,7 +485,7 @@ function maskConversationRanges(text, boundaries) {
 
 // Used directly by the gateway with the embedded detector. Check every rule
 // against the original field, then apply the union of all matching ranges.
-export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6) {
+export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6, retainedInputLengths) {
   const rules = activeRules({ categories: AUDIT_CATEGORIES, rules: enterpriseRules });
   rules.unshift({
     id: "ipv6",
@@ -494,6 +496,9 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
   const categories = new Map(enterpriseRules.map((rule) => [rule.id, rule.category]));
   const findings = [];
   const changes = [];
+  const inputRanges = {};
+  const matchedCategories = new Set();
+  let remainingRanges = MAX_INPUT_RANGES;
   let omitted = 0;
   const fields = [];
   if (isObject(body) && Array.isArray(body.messages)) {
@@ -510,8 +515,13 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
   for (const field of fields) {
     const text = field.text;
     const boundaries = [];
+    const ranges = [];
+    // Only captured text prefixes consume range slots or need an omission flag.
+    const retainedLength = retainedInputLengths ? retainedInputLengths[field.path] : 0;
+    let rangesTruncated = false;
     const embeddedIPv4Ends = new Set();
     for (const rule of rules) {
+      const category = rule.category === "custom" ? categories.get(rule.id) : rule.category;
       let count = 0;
       for (const match of ruleMatches(text, rule)) {
         const start = match.index;
@@ -529,22 +539,31 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
           continue;
         }
         count++;
-        if (!replace) continue;
         const prefix = rule.keepPrefix && match[1] ? match[1].length : 0;
+        if (end <= retainedLength) {
+          if (remainingRanges > 0) {
+            ranges.push({ start: start + prefix, end, category, rule: rule.id });
+            remainingRanges--;
+          } else {
+            rangesTruncated = true;
+          }
+        }
+        if (!replace) continue;
         boundaries.push({ offset: start, sensitive: 1, prefixes: prefix ? 1 : 0 });
         if (prefix) boundaries.push({ offset: start + prefix, sensitive: 0, prefixes: -1 });
         boundaries.push({ offset: end, sensitive: -1, prefixes: 0 });
       }
       if (!count) continue;
-      const category = rule.category === "custom" ? categories.get(rule.id) : rule.category;
+      matchedCategories.add(category);
       // Bound the retained evidence to the same 64 findings as the request
       // plugin API. Continue checking and replacing every subsequent match.
-      if (findings.length < 64) findings.push({ category: category, rule: rule.id, path: field.path, role: field.role || "", count: count });
+      if (findings.length < MAX_AUDIT_FINDINGS) findings.push({ category: category, rule: rule.id, path: field.path, role: field.role || "", count: count });
       else omitted++;
     }
+    if (ranges.length || rangesTruncated) inputRanges[field.path] = { ranges, ranges_truncated: rangesTruncated };
     if (boundaries.length) changes.push({ path: field.path, text: maskConversationRanges(text, boundaries) });
   }
-  return { findings: findings, changes: changes, omitted: omitted };
+  return { findings, changes, omitted, inputRanges, matchedCategories: [...matchedCategories] };
 }
 
 // redact applies every rule to text and returns the new text and the id of

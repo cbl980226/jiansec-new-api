@@ -35,6 +35,24 @@ func ListConversationRecords(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"items": items, "total": total, "p": query.Page, "page_size": query.PageSize})
 }
 
+func ListConversationPrivacyHits(c *gin.Context) {
+	query := struct {
+		model.ConversationPrivacyFilter
+		Page     int `form:"p" binding:"min=1,max=1000000"`
+		PageSize int `form:"page_size" binding:"min=1,max=100"`
+	}{Page: 1, PageSize: 20}
+	if err := c.ShouldBindQuery(&query); err != nil || (query.EndTimestamp > 0 && query.StartTimestamp > query.EndTimestamp) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid conversation filters"))
+		return
+	}
+	items, total, err := model.ListConversationPrivacyHits(c.Request.Context(), query.ConversationPrivacyFilter, (query.Page-1)*query.PageSize, query.PageSize)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load conversation records"))
+		return
+	}
+	common.ApiSuccess(c, gin.H{"items": items, "total": total, "p": query.Page, "page_size": query.PageSize})
+}
+
 func ListConversationModels(c *gin.Context) {
 	models, err := model.ListConversationModels(c.Request.Context())
 	if err != nil {
@@ -83,6 +101,24 @@ func ListConversationSession(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{"items": items, "total": total, "p": query.Page, "page_size": query.PageSize})
+}
+
+func ListSessionPrivacyHits(c *gin.Context) {
+	key := c.Param("key")
+	if len(key) != 64 {
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Conversation record not found"))
+		return
+	}
+	items, err := model.ListSessionPrivacyHits(c.Request.Context(), key)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Conversation record not found"))
+		return
+	}
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load conversation session"))
+		return
+	}
+	common.ApiSuccess(c, items)
 }
 
 func GetConversationRetentionSettings(c *gin.Context) {

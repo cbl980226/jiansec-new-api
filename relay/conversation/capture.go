@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
@@ -144,7 +145,12 @@ func (r *Capture) Finish(status int, stream bool) {
 		r.record.ResponseStatus = "interrupted"
 	}
 	r.record.Truncated = r.in.truncated || r.out.truncated
-	content := types.ConversationContent{Purpose: r.purpose, Input: r.in.content(), Output: r.out.content(), Audit: r.audit}
+	var inputRanges map[string]types.ConversationPartRanges
+	if r.audit != nil {
+		inputRanges = r.audit.InputRanges
+		r.audit.InputRanges = nil
+	}
+	content := types.ConversationContent{Purpose: r.purpose, Input: r.in.content(inputRanges), Output: r.out.content(nil), Audit: r.audit}
 	record := r.record
 	if pendingRecords.Add(1) > maxPendingRecords {
 		pendingRecords.Add(-1)
@@ -261,6 +267,17 @@ func Middleware() gin.HandlerFunc {
 				}
 				c.Request.Body = io.NopCloser(storage)
 			}
+		}
+		if protocol == "openai" {
+			// Only retained original message fields can receive highlight metadata.
+			// The capture already limits the number of parts and their total text.
+			lengths := make(map[string]int)
+			for _, part := range r.in.parts {
+				if strings.HasPrefix(part.key, "/messages/") && part.Text != "" && (part.Kind == "text" || part.Kind == "context") {
+					lengths[part.key] = jsplugin.UTF16Len(part.Text)
+				}
+			}
+			common.SetContextKey(c, constant.ContextKeyConversationInputLengths, lengths)
 		}
 		writer := &responseWriter{ResponseWriter: c.Writer, capture: r}
 		c.Writer = writer

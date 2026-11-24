@@ -162,7 +162,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", h.userID).Update("group", "vip").Error)
 	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
 	const policyURL = "/api/conversation-retention/audit-policy"
-	const userText = "Contact 13800138000 about the ticket. Check 10.24.8.17:8443. Review the password policy at 13:45."
+	const userText = "🚀 联系：Contact 13800138000 about the ticket. Check 10.24.8.17:8443. Review the password policy at 13:45."
 	const toolText = `Internal report RPT-4217 is ready. Host [2001:db8::27]:8443, password = "ticket-Only42!".`
 	ticket := fmt.Sprintf(`{"model":"%s","messages":[{"role":"user","content":%q},{"role":"assistant","tool_calls":[{"id":"lookup-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"lookup-1","content":%q}]}`, relayTestModel, userText, toolText)
 	const rules = `[{"name":"report-number","pattern":"RPT-[0-9]{4}","category":"custom"}]`
@@ -260,7 +260,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 				if tc.mode == "replace" {
 					assert.NotContains(t, upstream[0].Body, "13800138000")
 					assert.NotContains(t, upstream[0].Body, "RPT-4217")
-					assert.Equal(t, "Contact [REDACTED] about the ticket. Check [REDACTED]:8443. Review the password policy at 13:45.", user)
+					assert.Equal(t, "🚀 联系：Contact [REDACTED] about the ticket. Check [REDACTED]:8443. Review the password policy at 13:45.", user)
 					assert.Equal(t, `Internal report [REDACTED] is ready. Host [[REDACTED]]:8443, password = "[REDACTED]".`, tool)
 				} else {
 					assert.Equal(t, userText, user)
@@ -278,6 +278,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 			audit := detail.Get("audit")
 			if tc.mode == "off" {
 				assert.Empty(t, audit.Get("findings").Array())
+				assert.False(t, detail.Get(`input.#(role=="user").ranges`).Exists())
 				// Enabling audit later does not retroactively add evidence to a retained request.
 				changed := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"audit","groups":{},"rules":[]}`)
 				require.Equal(t, http.StatusOK, changed.Code)
@@ -286,6 +287,17 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 				assert.Empty(t, gjson.GetBytes(reopened.Body.Bytes(), "data.audit.findings").Array())
 				return
 			}
+			ranges := detail.Get(`input.#(role=="user").ranges`)
+			require.Len(t, ranges.Array(), 2)
+			for _, mark := range []struct {
+				category   string
+				start, end int64
+			}{{"phone", 14, 25}, {"ipv4", 50, 60}} {
+				got := ranges.Get(fmt.Sprintf(`#(category==%q)`, mark.category))
+				assert.Equal(t, mark.start, got.Get("start").Int())
+				assert.Equal(t, mark.end, got.Get("end").Int())
+			}
+			assert.Empty(t, detail.Get(`output.#.ranges`).Array())
 			assert.Equal(t, tc.mode, audit.Get("mode").String())
 			assert.Equal(t, "vip", audit.Get("group").String())
 			findings := audit.Get("findings")
@@ -341,10 +353,12 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 			requests := h.upstream.captured()
 			require.Len(t, requests, 1)
 			assert.Equal(t, tc.sentText, gjson.Get(requests[0].Body, "messages.0.content").String())
-			audit := latestConversationAuditDetail(t, api, adminToken).Get("audit")
+			detail := latestConversationAuditDetail(t, api, adminToken)
+			audit := detail.Get("audit")
 			assert.Equal(t, "sent", audit.Get("attempts.0.outcome").String())
 			assert.Equal(t, "clear", audit.Get("attempts.0.content_status").String())
 			if tc.mode == "replace" {
+				assert.False(t, detail.Get(`input.#(role=="user").ranges`).Exists(), "an egress-only finding has no location in the original input")
 				assert.Empty(t, audit.Get("findings").Array(), "the client sent a clean message")
 				sentFindings := audit.Get("attempts.0.findings").Array()
 				require.Len(t, sentFindings, 1)
@@ -372,6 +386,47 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 		assert.Equal(t, "replaced", findings.Get(`#(category=="phone").action`).String())
 		assert.Equal(t, "replaced", findings.Get(`#(rule=="report-number").action`).String())
 		assert.NotContains(t, audit.Raw, "literal-marker", "generated replacement text is not a source or egress hit")
+	})
+	t.Run("all matched categories remain filterable after the evidence limit", func(t *testing.T) {
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"audit","groups":{},"rules":[]}`)
+		require.Equal(t, http.StatusOK, response.Code)
+		messages := strings.Repeat(`{"role":"user","content":"Contact user@example.test"},`, 64) +
+			fmt.Sprintf(`{"role":"user","content":%q},{"role":"user","content":"last@example.test"},{"role":"user","content":"all clear"}`, strings.Repeat("198.51.100.27 ", 193))
+		result := h.post(t, "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[%s]}`, relayTestModel, messages))
+		require.Equal(t, http.StatusOK, result.status)
+		detail := latestConversationAuditDetail(t, api, adminToken)
+		for _, evidence := range []gjson.Result{detail.Get("audit"), detail.Get("audit.attempts.0")} {
+			assert.Len(t, evidence.Get("findings").Array(), 64)
+			assert.EqualValues(t, 2, evidence.Get("omitted_findings").Int())
+			assert.JSONEq(t, `["email","ipv4"]`, evidence.Get("matched_categories").Raw)
+		}
+		assert.Len(t, detail.Get("input.64.ranges").Array(), 192)
+		assert.Equal(t, "ipv4", detail.Get("input.64.ranges.0.category").String())
+		assert.True(t, detail.Get("input.64.ranges_truncated").Bool())
+		assert.Empty(t, detail.Get("input.65.ranges").Array())
+		assert.True(t, detail.Get("input.65.ranges_truncated").Bool())
+		assert.False(t, detail.Get("input.63.ranges_truncated").Exists())
+		assert.False(t, detail.Get("input.66.ranges_truncated").Exists())
+		list := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/privacy-hits?category=ip", adminToken, "")
+		require.Equal(t, http.StatusOK, list.Code)
+		row := gjson.GetBytes(list.Body.Bytes(), fmt.Sprintf("data.items.#(id==%d)", detail.Get("id").Int()))
+		assert.JSONEq(t, `["email","ip"]`, row.Get("categories").Raw)
+	})
+	t.Run("only complete matches in the retained input prefix have ranges", func(t *testing.T) {
+		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"block","groups":{},"rules":[]}`)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		const prefix = "🚀 13800138000 "
+		// The 64 KiB UTF-8 prefix stops four digits into the second number.
+		filler := strings.Repeat("界", (64*1024-len(prefix)-len(" 1390"))/len("界"))
+		body := strings.Replace(relayTestBody, "hello there", prefix+filler+" 13900139000", 1)
+		result := h.post(t, "/v1/chat/completions", body)
+		require.GreaterOrEqual(t, result.status, 400)
+		detail := latestConversationAuditDetail(t, api, adminToken)
+		assert.EqualValues(t, 2, detail.Get(`audit.findings.#(category=="phone").count`).Int())
+		part := detail.Get("input.0")
+		assert.True(t, part.Get("truncated").Bool())
+		require.True(t, strings.HasSuffix(part.Get("text").String(), " 1390"))
+		assert.JSONEq(t, `[{"start":3,"end":14,"category":"phone","rule":"phone"}]`, part.Get("ranges").Raw)
 	})
 	t.Run("local_validation_rejects_before_sending", func(t *testing.T) {
 		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"audit","groups":{},"rules":[]}`)
@@ -698,6 +753,51 @@ func TestConversationRetentionAdminManagement(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/cleanup/"+queued.Data.TaskID, userToken, "").Code)
 }
 
+func TestConversationPrivacyHitDashboard(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, user := newConversationAdminAPI(t, h)
+	const hits = "/api/conversation-retention/privacy-hits"
+	record := model.ConversationRecord{UserID: h.userID, Username: "capture-owner", Tool: "editor", SessionID: "privacy-session", CreatedAt: 10}
+	content := types.ConversationContent{Input: []types.ConversationPart{{Role: "user", Kind: "text", Text: "Review these changes"}}}
+	require.NoError(t, model.CreateConversationRecord(&record, content))
+	record.ID = 0
+	record.CreatedAt = 11
+	content.Audit = &types.ConversationAudit{Mode: "replace", Findings: []types.ConversationAuditFinding{{Category: "ipv4", Count: 1, Action: "replaced"}}}
+	require.NoError(t, model.CreateConversationRecord(&record, content))
+	list := conversationAPIRequest(t, api, http.MethodGet, hits, admin, "")
+	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
+	data := gjson.GetBytes(list.Body.Bytes(), "data")
+	require.EqualValues(t, 1, data.Get("total").Int())
+	row := data.Get("items.0")
+	assert.Equal(t, record.ID, row.Get("id").Int())
+	assert.Equal(t, "capture-owner", row.Get("username").String())
+	assert.Equal(t, "Review these changes", row.Get("title").String())
+	assert.EqualValues(t, 2, row.Get("request_count").Int())
+	assert.Equal(t, "replace", row.Get("mode").String())
+	assert.Equal(t, "replaced", row.Get("action").String())
+	assert.JSONEq(t, `["ip"]`, row.Get("categories").Raw)
+	assert.False(t, row.Get("input").Exists())
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, hits, user, "").Code)
+	for _, invalid := range []string{"?category=unsupported", "?mode=off", "?p=0", "?start_timestamp=3&end_timestamp=2"} {
+		assert.Equal(t, http.StatusBadRequest, conversationAPIRequest(t, api, http.MethodGet, hits+invalid, admin, "").Code)
+	}
+	list = conversationAPIRequest(t, api, http.MethodGet, hits+"?username=someone-else", admin, "")
+	require.Equal(t, http.StatusOK, list.Code)
+	assert.Zero(t, gjson.GetBytes(list.Body.Bytes(), "data.total").Int())
+
+	firstHit := record.ID
+	record.ID = 0
+	require.NoError(t, model.CreateConversationRecord(&record, types.ConversationContent{}))
+	record.ID = 0
+	require.NoError(t, model.CreateConversationRecord(&record, content))
+	endpoint := "/api/conversation-retention/sessions/" + record.ConversationKey + "/privacy-hits"
+	locator := conversationAPIRequest(t, api, http.MethodGet, endpoint, admin, "")
+	require.Equal(t, http.StatusOK, locator.Code, locator.Body.String())
+	assert.JSONEq(t, fmt.Sprintf(`[{"record_id":%d,"ordinal":2},{"record_id":%d,"ordinal":4}]`, firstHit, record.ID),
+		gjson.GetBytes(locator.Body.Bytes(), "data").Raw)
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, endpoint, user, "").Code)
+}
+
 func TestConversationManualCleanupScopes(t *testing.T) {
 	h := newRelayHarness(t)
 	api, admin, user := newConversationAdminAPI(t, h)
@@ -980,7 +1080,7 @@ func TestConversationModelSuggestionsUseRetainedModelsAndRequireAdmin(t *testing
 	token := &model.UserAccessToken{Name: "retention-scope-test", TokenHash: model.AccessTokenFingerprint(pat), TokenHint: model.AccessTokenHint(pat)}
 	require.NoError(t, token.SetScopes([]string{"log:read"}))
 	require.NoError(t, model.CreateUserAccessToken(admin.Id, token, service.AccessTokenMaxPerUser))
-	for _, path := range []string{endpoint, "/api/conversation-retention/records"} {
+	for _, path := range []string{endpoint, "/api/conversation-retention/records", "/api/conversation-retention/privacy-hits", "/api/conversation-retention/sessions/" + strings.Repeat("a", 64) + "/privacy-hits"} {
 		assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, path, pat, "").Code, path)
 	}
 }

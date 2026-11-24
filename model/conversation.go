@@ -20,24 +20,27 @@ import (
 )
 
 type ConversationRecord struct {
-	ID              int64  `json:"id" gorm:"primaryKey"`
-	RequestID       string `json:"request_id" gorm:"size:128;index"`
-	UserID          int    `json:"user_id" gorm:"index:idx_conversation_user_time,priority:1"`
-	Username        string `json:"username" gorm:"size:64"`
-	TokenID         int    `json:"token_id"`
-	TokenName       string `json:"token_name" gorm:"size:255"`
-	CreatedAt       int64  `json:"created_at" gorm:"autoCreateTime;index;index:idx_conversation_user_time,priority:2;index:idx_conversation_session_time,priority:2"`
-	Model           string `json:"model" gorm:"size:255"`
-	Tool            string `json:"tool" gorm:"size:255"`
-	SessionID       string `json:"session_id" gorm:"size:255"`
-	ConversationKey string `json:"conversation_key" gorm:"size:64;index:idx_conversation_session_time,priority:1"`
-	Protocol        string `json:"protocol" gorm:"size:64"`
-	StatusCode      int    `json:"status_code"`
-	ResponseStatus  string `json:"response_status" gorm:"size:32"`
-	Stream          bool   `json:"stream"`
-	Truncated       bool   `json:"truncated"`
-	CaptureError    string `json:"capture_error" gorm:"size:64"`
-	BodyExpired     bool   `json:"body_expired,omitempty"`
+	ID                   int64  `json:"id" gorm:"primaryKey"`
+	RequestID            string `json:"request_id" gorm:"size:128;index"`
+	UserID               int    `json:"user_id" gorm:"index:idx_conversation_user_time,priority:1"`
+	Username             string `json:"username" gorm:"size:64"`
+	TokenID              int    `json:"token_id"`
+	TokenName            string `json:"token_name" gorm:"size:255"`
+	CreatedAt            int64  `json:"created_at" gorm:"autoCreateTime;index;index:idx_conversation_user_time,priority:2;index:idx_conversation_session_time,priority:2;index:idx_conversation_privacy_time,priority:2"`
+	Model                string `json:"model" gorm:"size:255"`
+	Tool                 string `json:"tool" gorm:"size:255"`
+	SessionID            string `json:"session_id" gorm:"size:255"`
+	ConversationKey      string `json:"conversation_key" gorm:"size:64;index:idx_conversation_session_time,priority:1"`
+	Protocol             string `json:"protocol" gorm:"size:64"`
+	StatusCode           int    `json:"status_code"`
+	ResponseStatus       string `json:"response_status" gorm:"size:32"`
+	Stream               bool   `json:"stream"`
+	Truncated            bool   `json:"truncated"`
+	CaptureError         string `json:"capture_error" gorm:"size:64"`
+	BodyExpired          bool   `json:"body_expired,omitempty"`
+	PrivacyHitCategories *int64 `json:"-" gorm:"index"`
+	PrivacyHitMode       string `json:"-" gorm:"size:8;index:idx_conversation_privacy_time,priority:1"`
+	PrivacyHitAction     string `json:"-" gorm:"size:8"`
 }
 
 type ConversationSummary struct {
@@ -88,7 +91,10 @@ func migrateConversationRetention(db *gorm.DB) error {
 	}); err != nil {
 		return err
 	}
-	return db.AutoMigrate(&ConversationRecord{}, &ConversationBody{})
+	if err := db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}); err != nil {
+		return err
+	}
+	return backfillConversationPrivacyHits(db)
 }
 
 func ListConversationRecords(ctx context.Context, filter ConversationFilter, offset, limit int) ([]ConversationSummary, int64, error) {
@@ -130,9 +136,16 @@ func ListConversationRecords(ctx context.Context, filter ConversationFilter, off
 	if err := query.Select("listed.*").Order("listed.created_at DESC, listed.id DESC").Offset(max(offset, 0)).Limit(max(1, min(limit, 100))).Find(&anchors).Error; err != nil {
 		return nil, 0, err
 	}
+	items, err := summarizeConversationRecords(ctx, anchors)
+	return items, total, err
+}
+
+// summarizeConversationRecords resolves the full retained session for each
+// listed request, including when several privacy hits share one session.
+func summarizeConversationRecords(ctx context.Context, anchors []ConversationRecord) ([]ConversationSummary, error) {
 	items := make([]ConversationSummary, len(anchors))
 	if len(anchors) == 0 {
-		return items, total, nil
+		return items, nil
 	}
 
 	type groupIdentity struct {
@@ -142,17 +155,21 @@ func ListConversationRecords(ctx context.Context, filter ConversationFilter, off
 		SessionID string
 		RecordID  int64
 	}
-	byGroup := make(map[groupIdentity]int, len(anchors))
+	byGroup := make(map[groupIdentity][]int, len(anchors))
 	scope := DB.Where("1 = 0")
 	for i, record := range anchors {
 		identity := groupIdentity{Key: record.ConversationKey, UserID: record.UserID, Tool: record.Tool, SessionID: record.SessionID}
 		if record.ConversationKey == "" || record.SessionID == "" {
 			identity.RecordID = record.ID
-			scope = scope.Or("id = ?", record.ID)
-		} else {
-			scope = scope.Or("conversation_key = ? AND user_id = ? AND tool = ? AND session_id = ?", record.ConversationKey, record.UserID, record.Tool, record.SessionID)
 		}
-		byGroup[identity] = i
+		if len(byGroup[identity]) == 0 {
+			if identity.RecordID != 0 {
+				scope = scope.Or("id = ?", record.ID)
+			} else {
+				scope = scope.Or("conversation_key = ? AND user_id = ? AND tool = ? AND session_id = ?", record.ConversationKey, record.UserID, record.Tool, record.SessionID)
+			}
+		}
+		byGroup[identity] = append(byGroup[identity], i)
 		items[i] = ConversationSummary{ConversationRecord: record, Models: []string{}}
 	}
 	// Statistics use all retained calls in the selected conversations. A model
@@ -172,27 +189,27 @@ func ListConversationRecords(ctx context.Context, filter ConversationFilter, off
 		Select("conversation_key, user_id, tool, session_id, " + standalone + " AS standalone_id, model, COUNT(*) AS request_count").
 		Group("conversation_key, user_id, tool, session_id, model, " + standalone).
 		Order("model ASC").Scan(&groups).Error; err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	for _, group := range groups {
 		identity := groupIdentity{Key: group.ConversationKey, UserID: group.UserID, Tool: group.Tool, SessionID: group.SessionID, RecordID: group.StandaloneID}
-		i, ok := byGroup[identity]
-		if !ok {
-			continue
-		}
-		items[i].RequestCount += group.RequestCount
-		if group.Model != "" {
-			items[i].Models = append(items[i].Models, group.Model)
+		for _, i := range byGroup[identity] {
+			items[i].RequestCount += group.RequestCount
+			if group.Model != "" {
+				items[i].Models = append(items[i].Models, group.Model)
+			}
 		}
 	}
-	for i := range items {
-		title, err := loadConversationTitle(ctx, items[i].ConversationRecord)
+	for _, indexes := range byGroup {
+		title, err := loadConversationTitle(ctx, items[indexes[0]].ConversationRecord)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-		items[i].Title = title
+		for _, i := range indexes {
+			items[i].Title = title
+		}
 	}
-	return items, total, nil
+	return items, nil
 }
 
 // loadConversationTitle reads bounded batches in chronological order. It keeps
@@ -323,17 +340,24 @@ func GetConversationRecord(ctx context.Context, id int64) (*ConversationDetail, 
 	return &detail, nil
 }
 
-func ListConversationSession(ctx context.Context, key string, offset, limit int) ([]ConversationDetail, int64, error) {
+func conversationSessionRecords(ctx context.Context, key string) (*gorm.DB, error) {
 	var anchor ConversationRecord
 	if err := DB.WithContext(ctx).Where("conversation_key = ? AND session_id <> ?", key, "").First(&anchor).Error; err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	// The server-generated key is also constrained by its stored owner, tool
 	// and session, so a supplied key never expands the grouping boundary.
-	query := DB.WithContext(ctx).Model(&ConversationRecord{}).Where(
+	return DB.WithContext(ctx).Model(&ConversationRecord{}).Where(
 		"conversation_key = ? AND user_id = ? AND tool = ? AND session_id = ?",
 		key, anchor.UserID, anchor.Tool, anchor.SessionID,
-	)
+	), nil
+}
+
+func ListConversationSession(ctx context.Context, key string, offset, limit int) ([]ConversationDetail, int64, error) {
+	query, err := conversationSessionRecords(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -550,6 +574,7 @@ func CreateConversationRecord(record *ConversationRecord, content types.Conversa
 	if content.Output == nil {
 		content.Output = []types.ConversationPart{}
 	}
+	record.setPrivacyHit(content.Audit)
 	encoded, err := common.Marshal(content)
 	if err != nil {
 		return err

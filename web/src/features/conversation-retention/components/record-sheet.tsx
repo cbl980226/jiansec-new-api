@@ -17,11 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { TruncatedCell } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import {
   Sheet,
@@ -31,11 +33,16 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { toIntlLocale } from '@/i18n/languages'
+import { getUserAvatarStyle, getUserAvatarFallback } from '@/lib/avatar'
 import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getRecord } from '../api'
+import {
+  conversationSessionPageSize,
+  getRecord,
+  getSessionPrivacyHits,
+} from '../api'
 import type { ConversationSummary } from '../types'
 import { RecordContent } from './record-content'
 import { SessionRecords } from './session-records'
@@ -43,20 +50,38 @@ import { SessionRecords } from './session-records'
 export function RecordSheet(props: {
   record: ConversationSummary
   onClose: () => void
+  privacyHit?: boolean
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const userId = useAuthStore((state) => state.auth.user?.id)
   const conversationKey = props.record.conversation_key
+  const grouped = Boolean(conversationKey) && !props.privacyHit
+  const [position, setPosition] = useState<{
+    page: number
+    target?: { record_id: number; ordinal: number }
+  }>({ page: 1 })
+  const hits = useQuery({
+    queryKey: [
+      'conversation-retention',
+      userId,
+      'session-privacy-hits',
+      conversationKey,
+    ],
+    queryFn: () => getSessionPrivacyHits(conversationKey),
+    enabled: grouped,
+    gcTime: 0,
+    retry: false,
+  })
   const query = useQuery({
     queryKey: ['conversation-retention', userId, 'record', props.record.id],
     queryFn: () => getRecord(props.record.id),
-    enabled: !conversationKey,
+    enabled: !grouped,
     gcTime: 0,
     retry: false,
   })
   let calls = t('Independent request')
-  if (conversationKey) {
+  if (grouped) {
     calls =
       props.record.request_count === 1
         ? t('1 call')
@@ -85,32 +110,100 @@ export function RecordSheet(props: {
             </SheetClose>
           </div>
           <div className='text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-xs'>
-            <span className='text-foreground text-[13px] font-medium'>
+            <span className='text-foreground flex items-center gap-1.5 text-[13px] font-medium'>
+              <Avatar className='ring-border/60 size-6 shrink-0 ring-1'>
+                <AvatarFallback
+                  className='bg-muted/50 text-[11px] font-semibold'
+                  style={
+                    props.record.username
+                      ? getUserAvatarStyle(props.record.username)
+                      : undefined
+                  }
+                >
+                  {getUserAvatarFallback(props.record.username)}
+                </AvatarFallback>
+              </Avatar>
               {props.record.username || '—'}
             </span>
-            <span>{props.record.tool || '—'}</span>
-            <TruncatedCell className='max-w-[20rem] text-[13px]' tabIndex={0}>
-              {props.record.models.join(', ')}
-            </TruncatedCell>
-            <span className='whitespace-nowrap sm:ml-auto'>
-              {t('Last activity')}{' '}
+            {query.data?.audit?.group && <span>{query.data.audit.group}</span>}
+            {!props.privacyHit && (
+              <>
+                <span>{props.record.tool || '—'}</span>
+                <TruncatedCell
+                  className='max-w-[20rem] text-[13px]'
+                  tabIndex={0}
+                >
+                  {props.record.models.join(', ')}
+                </TruncatedCell>
+              </>
+            )}
+            <span
+              className={
+                grouped ? 'whitespace-nowrap sm:ml-auto' : 'whitespace-nowrap'
+              }
+            >
+              {grouped ? t('Last activity') : t('Time')}{' '}
               {dayjs
                 .unix(props.record.created_at)
                 .format('YYYY-MM-DD HH:mm:ss')}
             </span>
           </div>
-          <div className='flex items-center gap-2 text-[13px]'>
-            <span>{calls}</span>
-            <span className='text-muted-foreground ml-auto text-xs'>
-              {t('Read only')}
-            </span>
-          </div>
+          {!props.privacyHit && (
+            <div className='flex flex-wrap items-center gap-2 text-[13px]'>
+              <span>{calls}</span>
+              {grouped && !!hits.data?.length && (
+                <nav
+                  aria-label={t('Privacy hits')}
+                  className='flex max-h-24 min-w-0 flex-wrap items-center gap-1 overflow-auto border-l pl-2'
+                >
+                  <span className='text-muted-foreground'>
+                    {t('Privacy hits')}
+                  </span>
+                  {hits.data.map((hit) => (
+                    <Button
+                      key={hit.record_id}
+                      type='button'
+                      size='xs'
+                      variant='outline'
+                      onClick={() =>
+                        setPosition({
+                          page: Math.ceil(
+                            hit.ordinal / conversationSessionPageSize
+                          ),
+                          target: { ...hit },
+                        })
+                      }
+                    >
+                      {t('Call {{number}}', {
+                        number: formatNumber(hit.ordinal, locale),
+                      })}
+                    </Button>
+                  ))}
+                </nav>
+              )}
+              {grouped && hits.isError && (
+                <Button
+                  size='xs'
+                  variant='outline'
+                  onClick={() => void hits.refetch()}
+                >
+                  {t('Retry loading privacy hits')}
+                </Button>
+              )}
+              <span className='text-muted-foreground ml-auto text-xs'>
+                {t('Read only')}
+              </span>
+            </div>
+          )}
         </SheetHeader>
         <div className='min-h-0 flex-1 overflow-y-auto p-4 sm:p-6'>
-          {conversationKey ? (
+          {grouped ? (
             <SessionRecords
               key={conversationKey}
               conversationKey={conversationKey}
+              page={position.page}
+              target={position.target}
+              onPageChange={(page) => setPosition({ page })}
             />
           ) : (
             <>
@@ -122,7 +215,10 @@ export function RecordSheet(props: {
                 />
               )}
               {query.data && !query.isError && (
-                <RecordContent record={query.data} requestNumber={1} />
+                <RecordContent
+                  record={query.data}
+                  requestNumber={props.privacyHit ? undefined : 1}
+                />
               )}
             </>
           )}
