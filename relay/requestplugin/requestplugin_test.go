@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
 	"github.com/gin-gonic/gin"
@@ -1853,6 +1854,492 @@ func TestFormBodyIngress(t *testing.T) {
 		assert.Equal(t, errorInvalidEffect, steps[0].Error, ops)
 		assert.Equal(t, raw, storedBody(t, c), ops)
 	}
+}
+
+func useAuditPolicy(t *testing.T, policy string) {
+	t.Helper()
+	before, err := common.Marshal(operation_setting.GetConversationAuditPolicy())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, operation_setting.LoadConversationAuditPolicy(string(before))) })
+	require.NoError(t, operation_setting.LoadConversationAuditPolicy(policy))
+}
+
+func TestConversationPrivacyOnTaskSubmission(t *testing.T) {
+	useAuditPolicy(t, `{"default_mode":"off","profiles":[{"id":"employee-ids","name":"Employee IDs","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"employee","pattern":"EMP-[0-9]+","replacement":"[staff]"}]}}]}`)
+	c := newContext(`{"prompt":"draw EMP-12","model":"image"}`, "default")
+	c.Request.URL.Path = "/v1/images/generations"
+	changed, _, _, apiErr := SubmitIngress(c, types.RelayFormatOpenAIImage, "image")
+	require.Nil(t, apiErr)
+	require.True(t, changed)
+	assert.JSONEq(t, `{"prompt":"draw [staff]","model":"image"}`, string(storedBody(t, c)))
+	audit := ConversationAudit(c)
+	require.NotNil(t, audit)
+	require.Len(t, audit.Findings, 1)
+	assert.Equal(t, "employee", audit.Findings[0].Rule)
+	assert.Equal(t, "replaced", audit.Findings[0].Action)
+}
+
+func TestAuditModeAppliesToResponsesAndImagePrompts(t *testing.T) {
+	useAuditPolicy(t, `{"default_mode":"replace"}`)
+	c := newContext(`{"input":"mail jane@example.com"}`, "default")
+	c.Request.URL.Path = "/v1/responses"
+	_, _, apiErr := Ingress(c, types.RelayFormatOpenAIResponses)
+	require.Nil(t, apiErr)
+	assert.JSONEq(t, `{"input":"mail [REDACTED]"}`, string(storedBody(t, c)))
+	c = newContext(`{"prompt":"mail jane@example.com","n":2}`, "default")
+	c.Request.URL.Path = "/v1/images/generations"
+	changed, _, _, apiErr := SubmitIngress(c, types.RelayFormatOpenAIImage, "image")
+	require.Nil(t, apiErr)
+	assert.True(t, changed)
+	assert.JSONEq(t, `{"prompt":"mail [REDACTED]","n":2}`, string(storedBody(t, c)))
+}
+
+func TestUnifiedPrivacySelectsOneActionBeforeRewriting(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"block","categories":["phone"],"replacement":"[phone]","final_check":"reject","exceptions":[{"scope":"account_group","value":"dev","mode":"audit"},{"scope":"channel","value":"9","mode":"replace"}]}`)
+	for _, tc := range []struct {
+		channel          int
+		wantText, action string
+		reasons          int
+	}{{7, "13800138000 jane@example.org", "observed", 1}, {9, "[phone] jane@example.org", "replaced", 2}} {
+		c := newContext(`{"prompt":"13800138000 jane@example.org"}`, "route")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "dev")
+		common.SetContextKey(c, constant.ContextKeyChannelId, tc.channel)
+		_, _, _, apiErr := SubmitIngress(c, types.RelayFormatOpenAIImage, "image")
+		require.Nil(t, apiErr)
+		assert.Equal(t, tc.wantText, gjson.GetBytes(storedBody(t, c), "prompt").String())
+		audit := ConversationAudit(c)
+		require.NotNil(t, audit)
+		require.Len(t, audit.Findings, 1)
+		assert.Equal(t, tc.action, audit.Findings[0].Action)
+		raw, err := common.Marshal(audit)
+		require.NoError(t, err)
+		assert.Len(t, gjson.GetBytes(raw, "matched_exceptions").Array(), tc.reasons)
+	}
+}
+
+func TestUnifiedPrivacyStreamsLongEnterpriseMatch(t *testing.T) {
+	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":[],"replacement":"[private]","final_check":"reject","rules":[{"name":"reference","pattern":"REF:[a-z]+\\s+END","category":"custom"}]}`)
+	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	_, _ = c.Writer.Write([]byte(chatChunk("before REF:"+strings.Repeat("a", 192), "")))
+	_, _ = c.Writer.Write([]byte(chatChunk(" ", "")))
+	assert.NotContains(t, chatText(recorder.Body.String()), "REF:")
+	_, _ = c.Writer.Write([]byte(chatChunk("END after", "")))
+	_, _ = c.Writer.Write([]byte(chatChunk("", "stop")))
+	_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
+	finish()
+	assert.Equal(t, "before *** after", chatText(recorder.Body.String()))
+	require.NotNil(t, ConversationAudit(c))
+	assert.Equal(t, []string{"reference"}, ConversationAudit(c).RuleNames())
+}
+
+func TestUnifiedPrivacyChecksSSEEndOfInput(t *testing.T) {
+	const phone = "13800138000"
+	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":["phone"],"replacement":"[private]","final_check":"reject"}`)
+	for _, tc := range []struct{ name, tail, want string }{
+		{"complete data with one newline", strings.TrimSuffix(chatChunk(phone, ""), "\n"), "Call ***"},
+		{"complete data without newline", strings.TrimRight(chatChunk(phone, ""), "\n"), "Call ***"},
+		{"incomplete data", `data: {"choices":[{"delta":{"content":"13800138000`, "Call "},
+		{"no trailing data", "", "Call "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+			finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
+			c.Writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = c.Writer.Write([]byte(chatChunk("Call ", "") + tc.tail[:len(tc.tail)/2]))
+			_, _ = c.Writer.WriteString(tc.tail[len(tc.tail)/2:])
+			finish()
+			assert.NotContains(t, recorder.Body.String(), phone)
+			assert.Equal(t, tc.want, chatText(recorder.Body.String()))
+		})
+	}
+}
+
+func TestUnifiedPrivacyRejectsTruncatedJSONAnswer(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":["phone"],"replacement":"[private]","final_check":"reject"}`)
+	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
+	c.Writer.Header().Set("Content-Type", "application/json")
+	_, _ = c.Writer.WriteString(`{"choices":[{"message":{"role":"assistant","content":"13800138000`)
+	finish()
+	assert.NotContains(t, recorder.Body.String(), "13800138000")
+	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+	assert.Equal(t, "request_plugin_failed", gjson.Get(recorder.Body.String(), "error.code").Str)
+}
+
+func TestUnifiedPrivacyUnconfirmedStreamLimitStopsReply(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previous := constant.StreamScannerMaxBufferMB
+	constant.StreamScannerMaxBufferMB = 1
+	t.Cleanup(func() { constant.StreamScannerMaxBufferMB = previous })
+	useAuditPolicy(t, `{"version":2,"default_mode":"off","categories":[],"rules":[{"name":"staff","category":"custom","pattern":"STAFF-[0-9]+"}],"replacement":"[private]","mask_replies":true,"final_check":"reject"}`)
+	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	_, _ = c.Writer.Write([]byte(chatChunk(strings.Repeat("a", 1<<20), "")))
+	_, _ = c.Writer.Write([]byte(chatChunk(strings.Repeat("b", 32), "")))
+	finish()
+	assert.Empty(t, chatText(recorder.Body.String()))
+	assert.Contains(t, recorder.Body.String(), "request_plugin_failed")
+	require.NotNil(t, ConversationAudit(c))
+	assert.True(t, ConversationAudit(c).InspectionFailed)
+}
+
+func TestUnifiedPrivacyWebSocketLongEmail(t *testing.T) {
+	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":["email"],"replacement":"[private]","final_check":"reject"}`)
+	session := newRealtimeSession(t)
+	session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
+	address := strings.Repeat("a", 60) + "@" + strings.Repeat("b", 55) + "." + strings.Repeat("c", 55) + ".example"
+	for _, s := range []string{"Mail " + address[:145], address[145:] + " now."} {
+		session.ServerEvent("response.text.delta", realtimeDelta("response.text.delta", s), nil, 0)
+	}
+	assert.Contains(t, strings.Join(session.client, ""), "Mail ")
+	session.ServerEvent("response.done", realtimeDone(gin.H{"type": "text", "text": "Mail " + address + " now."}), nil, 0)
+	var text strings.Builder
+	for _, message := range session.client {
+		if gjson.Get(message, "type").Str == "response.text.delta" {
+			text.WriteString(gjson.Get(message, "delta").Str)
+		}
+		assert.False(t, strings.Contains(message, address[:32]))
+	}
+	assert.Equal(t, "Mail *** now.", text.String())
+	assert.Equal(t, "Mail *** now.", gjson.Get(session.client[len(session.client)-1], "response.output.0.content.0.text").Str)
+}
+
+func TestUnifiedPrivacyRealtimeTranscriptChecksBeforeRelease(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":[],"replacement":"[private]","final_check":"reject","rules":[{"name":"staff","category":"custom","pattern":"STAFF-[a-z]+-END"}]}`)
+	session := newRealtimeSession(t)
+	session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
+	value := "STAFF-" + strings.Repeat("a", 192) + "-END"
+	for _, chunk := range []string{value[:160], value[160:]} {
+		session.ServerEvent("response.audio_transcript.delta", realtimeDelta("response.audio_transcript.delta", chunk), nil, 0)
+	}
+	session.ServerEvent("response.done", realtimeDone(gin.H{"type": "audio", "transcript": value}), nil, 0)
+	for _, message := range session.client {
+		assert.False(t, strings.Contains(message, "STAFF-"), "unconfirmed transcript reached client")
+	}
+	assert.Contains(t, strings.Join(session.client, ""), "response_rejected")
+}
+func TestUnifiedPrivacyChecksAttachmentsAndReplies(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","mask_replies":true,"categories":["ip"],"replacement":"[internal]","final_check":"reject","rules":[{"name":"staff","pattern":"EMP-[0-9]+","category":"custom","replacement":"[staff]"}]}`)
+	c := newContext(chatBody(chatFile("contact.txt", dataURI("text/plain", []byte("EMP-75")))), "default")
+	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	require.Nil(t, apiErr)
+	assert.Contains(t, string(storedBody(t, c)), dataURI("text/plain", []byte("[staff]")))
+	c = newContext(chatBody(chatFile("letter.pdf", dataURI("application/pdf", testPDF("EMP-75", "")))), "default")
+	_, _, apiErr = Ingress(c, types.RelayFormatOpenAI)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, "blocked", ConversationAudit(c).Findings[0].Action)
+
+	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
+	writeAnswer(c, chatAnswer("host 2001:db8::ca and EMP-32"))
+	finish()
+	assert.Equal(t, "host *** and ***", gjson.Get(recorder.Body.String(), "choices.0.message.content").String())
+	assert.ElementsMatch(t, []string{"ipv6", "staff"}, ConversationAudit(c).RuleNames())
+
+	session := newRealtimeSession(t)
+	event, err := common.Marshal(map[string]any{"type": "conversation.item.create", "item": map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_file", "filename": "staff.pdf", "file_data": dataURI("application/pdf", testPDF("EMP-75", ""))}}}})
+	require.NoError(t, err)
+	_, dropped := session.ClientEvent("conversation.item.create", event)
+	assert.True(t, dropped)
+
+}
+
+func TestUnifiedPrivacyChecksFinalTaskBody(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"[private]","final_check":"reject"}`)
+	c := newContext(`{"prompt":"a sketch"}`, "default")
+	_, _, _, apiErr := SubmitIngress(c, types.RelayFormatTask, "image")
+	require.Nil(t, apiErr)
+	_, apiErr = TaskEgress(c, newInfo(), strings.NewReader(`{"input":{"prompt":"deliver to alice@example.org"}}`))
+	require.NotNil(t, apiErr)
+	assert.Equal(t, "blocked", ConversationAudit(c).Attempts[0].Outcome)
+}
+
+func TestUnifiedPrivacyRetryUsesOriginalInput(t *testing.T) {
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["phone"],"replacement":"[private]","final_check":"reject","exceptions":[{"scope":"channel","value":"8","mode":"off"}]}`)
+	const original = "contact 13800138000"
+	c := newContext(`{"prompt":"contact 13800138000"}`, "default")
+	common.SetContextKey(c, constant.ContextKeyChannelId, 7)
+	_, _, _, apiErr := SubmitIngress(c, types.RelayFormatOpenAIImage, "image")
+	require.Nil(t, apiErr)
+	require.Equal(t, "contact [private]", gjson.GetBytes(storedBody(t, c), "prompt").String())
+	track := TrackConversationAttempt(c, 7)
+	require.NotNil(t, track)
+	track()
+	changed, _, _, apiErr := SelectedPrivacyIngress(c, 8)
+	require.Nil(t, apiErr)
+	require.True(t, changed)
+	require.Equal(t, original, gjson.GetBytes(storedBody(t, c), "prompt").String())
+	audit := ConversationAudit(c)
+	require.NotNil(t, audit)
+	require.Equal(t, "off", audit.Mode)
+	require.Len(t, audit.Attempts, 1)
+	assert.Equal(t, "replace", audit.Attempts[0].Mode)
+	assert.Equal(t, "phone", audit.Attempts[0].Findings[0].Rule)
+}
+
+// A retry can change the privacy decision, but an ingress service and the
+// transformations that it approved belong to the request as a whole.
+func TestUnifiedPrivacyRetryKeepsIngressOnce(t *testing.T) {
+	const raw = "contact 13800138000"
+	const masked = "contact [private]"
+	for _, tc := range []struct {
+		name, first, second         string
+		firstChannel, secondChannel int
+	}{
+		{"relax", masked, raw, 7, 8}, {"tighten", raw, masked, 8, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["phone","email"],"replacement":"[private]","final_check":"off","exceptions":[{"scope":"channel","value":"8","mode":"off"}]}`)
+			server, calls := newService(t)
+			setupPlugins(t, "[]")
+			registerNetPlugin(t)
+			setInstances(t, `[{"id":"review","name":"Review","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/check"}},{"id":"mark","name":"Mark","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"test","path":"/prompt","value":"`+tc.first+`"},{"op":"add","path":"/tags/-","value":"reviewed"},{"op":"add","path":"/negative_prompt","value":"reply to reviewed@example.org"}]}]}}}]`)
+			c := newContext(`{"prompt":"contact 13800138000","tags":[]}`, "default")
+			common.SetContextKey(c, constant.ContextKeyChannelId, tc.firstChannel)
+			_, steps, _, apiErr := SubmitIngress(c, types.RelayFormatOpenAIImage, "image")
+			require.Nil(t, apiErr)
+			require.Len(t, steps, 2)
+			require.Equal(t, tc.first, gjson.Get(receive(t, calls).Body, "prompt").String())
+			changed, steps, record, apiErr := SelectedPrivacyIngress(c, tc.secondChannel)
+			require.Nil(t, apiErr)
+			assert.True(t, changed)
+			assert.Empty(t, calls, "the external reviewer has already accepted this request")
+			assert.Empty(t, steps)
+			assert.Empty(t, record)
+			body := storedBody(t, c)
+			assert.Equal(t, tc.second, gjson.GetBytes(body, "prompt").String())
+			assert.JSONEq(t, `["reviewed"]`, gjson.GetBytes(body, "tags").Raw)
+			if tc.name == "tighten" {
+				assert.Equal(t, "reply to [private]", gjson.GetBytes(body, "negative_prompt").String())
+				assert.Contains(t, ConversationAudit(c).RuleNames(), "email", "record the replacement in a plugin-written field")
+			}
+		})
+	}
+}
+
+func TestUnifiedPrivacyRejectsRetryWithAmbiguousIngressWrite(t *testing.T) {
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["phone"],"replacement":"[private]","final_check":"reject","exceptions":[{"scope":"channel","value":"8","mode":"off"}]}`)
+	server, calls := newService(t)
+	setupPlugins(t, "[]")
+	registerNetPlugin(t)
+	prefix, err := jsplugin.DefaultRegistry.Register(`export const meta={apiVersion:1,key:"rp-prefix",name:"Prefix",version:"1.0.0",author:{name:"Test"}};
+        export function ingress(ctx, req) {
+            const prompt = req.body.edit === "constant" ? "approved" : "reviewed: " + req.body.prompt;
+            let op = {op:"replace",path:"/prompt",value:prompt};
+            if (req.body.edit === "parent") op = {op:"replace",path:"",value:{...req.body,prompt}};
+            if (req.body.edit === "derived" || req.body.edit === "marker-only") op = {op:"add",path:"/negative_prompt",value:prompt};
+            return {action:"continue",effects:[{type:"json.patch",ops:[op,{op:"add",path:"/metadata",value:"[private]"}]}]};
+        }`, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(prefix.Meta.Key) })
+	setInstances(t, `[{"id":"review","name":"Review","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/check"}},{"id":"prefix","name":"Prefix","plugin":"rp-prefix","enabled":true,"global":true}]`)
+	for _, edit := range []string{"field", "parent", "constant", "derived", "marker-only"} {
+		t.Run(edit, func(t *testing.T) {
+			original, masked := "contact 13800138000", "contact [private]"
+			if edit == "marker-only" {
+				original, masked = "13800138000", "[private]"
+			}
+			c := newContext(`{"prompt":"`+original+`","edit":"`+edit+`"}`, "default")
+			common.SetContextKey(c, constant.ContextKeyChannelId, 7)
+			_, _, _, apiErr := SubmitIngress(c, types.RelayFormatOpenAIImage, "image")
+			require.Nil(t, apiErr)
+			assert.Equal(t, masked, gjson.Get(receive(t, calls).Body, "prompt").String())
+			switch edit {
+			case "derived", "marker-only":
+				assert.Equal(t, "reviewed: "+masked, gjson.GetBytes(storedBody(t, c), "negative_prompt").String())
+			case "field", "parent":
+				assert.Equal(t, "reviewed: "+masked, gjson.GetBytes(storedBody(t, c), "prompt").String())
+			}
+			_, _, _, apiErr = SelectedPrivacyIngress(c, 8)
+			assert.Empty(t, calls)
+			if edit == "constant" {
+				require.Nil(t, apiErr)
+				body := storedBody(t, c)
+				assert.Equal(t, "approved", gjson.GetBytes(body, "prompt").String())
+				assert.Equal(t, "[private]", gjson.GetBytes(body, "metadata").String())
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Contains(t, apiErr.Error(), "privacy_ingress_replay_conflict")
+			audit := ConversationAudit(c)
+			require.NotNil(t, audit)
+			require.NotEmpty(t, audit.Attempts)
+			attempt := audit.Attempts[len(audit.Attempts)-1]
+			assert.Equal(t, "not_sent", attempt.Outcome)
+			assert.Equal(t, 8, attempt.ChannelID)
+			assert.Equal(t, "privacy_ingress_replay_conflict", attempt.Reason)
+		})
+	}
+}
+
+func TestUnifiedPrivacyReportsOnlyActualReplacements(t *testing.T) {
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"[private]","final_check":"off","rules":[{"category":"custom","name":"same","pattern":"EMP-[0-9]+","replacement":"EMP-0"},{"category":"custom","name":"internal-mail","pattern":"alice@example[.]org","replacement":"[staff]"}]}`)
+	c := newContext(`{"input":"alice@example.org EMP-0 EMP-7"}`, "default")
+	_, _, apiErr := Ingress(c, types.RelayFormatOpenAIResponses)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "[staff] EMP-0 EMP-0", gjson.GetBytes(storedBody(t, c), "input").String())
+	var observed, replaced int
+	for _, f := range ConversationAudit(c).Findings {
+		if f.Rule == "same" {
+			if f.Action == "observed" {
+				observed += f.Count
+			}
+			if f.Action == "replaced" {
+				replaced += f.Count
+			}
+		}
+	}
+	assert.Equal(t, 1, observed)
+	assert.Equal(t, 1, replaced)
+}
+
+func TestUnifiedPrivacyVerifiesAttachmentsAddedBeforeSending(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"[private]","final_check":"reject"}`)
+	c := newContext(`{"messages":[{"content":"read the attached letter"}]}`, "default")
+	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	require.Nil(t, apiErr)
+	raw := chatBody(chatFile("letter.pdf", dataURI("application/pdf", testPDF("alice@example.org", ""))))
+	req, err := http.NewRequest(http.MethodPost, "https://upstream.example.test/v1/chat/completions", strings.NewReader(raw))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	attempt, apiErr := InspectUpstreamConversation(c, req, types.RelayFormatOpenAI, true)
+	require.NotNil(t, apiErr)
+	require.NotNil(t, attempt)
+	require.Len(t, attempt.Findings, 1)
+	assert.Equal(t, "blocked", attempt.Findings[0].Action)
+}
+
+func TestUnifiedPrivacyRealtimeVerifiesEventAfterIngress(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"other@example.org","final_check":"reject"}`)
+	session := newRealtimeSession(t)
+	_, dropped := session.ClientEvent("session.update", []byte(`{"type":"session.update","session":{"instructions":"reach jane@example.org"}}`))
+	assert.True(t, dropped)
+}
+
+func TestUnifiedPrivacyMultipartFinalFields(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	contentType, base := testForm(t)
+	for _, tc := range []struct {
+		marker  string
+		blocked bool
+	}{{"[private]", false}, {"other@example.org", true}} {
+		useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"`+tc.marker+`","final_check":"reject"}`)
+		c := newContext(`{"prompt":"originally clear"}`, "default")
+		_, _, apiErr := Ingress(c, types.RelayFormatOpenAIImage)
+		require.Nil(t, apiErr)
+		changed := bytes.Replace(base, []byte("call 555 now"), []byte("send to jane@example.org"), 1)
+		req, err := http.NewRequest(http.MethodPost, "https://upstream.example.test/v1/images/edits", bytes.NewReader(changed))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", contentType)
+		attempt, apiErr := InspectUpstreamConversation(c, req, types.RelayFormatOpenAIImage, true)
+		require.NotNil(t, attempt)
+		if tc.blocked {
+			require.NotNil(t, apiErr)
+			assert.Equal(t, "blocked", attempt.Outcome)
+			continue
+		}
+		require.Nil(t, apiErr)
+		sent, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		assert.Equal(t, bytes.Replace(base, []byte("call 555 now"), []byte("send to [private]"), 1), sent)
+	}
+}
+
+func TestUnifiedPrivacyChecksSDKAndSocketChannelCandidates(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, channelType := range []int{constant.ChannelTypeAws, constant.ChannelTypeXunfei} {
+		for _, mode := range []string{"replace", "audit"} {
+			useAuditPolicy(t, `{"version":2,"default_mode":"`+mode+`","categories":["email"],"replacement":"[private]","final_check":"reject"}`)
+			c := newContext(`{"messages":[{"content":"clean"}]}`, "default")
+			_, _, err := Ingress(c, types.RelayFormatOpenAI)
+			require.Nil(t, err)
+			info := newInfo()
+			info.ChannelType = channelType
+			track := TrackConversationAttempt(c, info.ChannelId)
+			err = Egress(c, info, []byte(`{"messages":[{"content":"added by override: staff@example.org"}]}`))
+			track()
+			if mode == "replace" {
+				require.NotNil(t, err)
+			} else {
+				require.Nil(t, err)
+			}
+			audit := ConversationAudit(c)
+			require.Len(t, audit.Attempts, 1)
+			assert.Equal(t, "unchecked", audit.Attempts[0].ContentStatus)
+			assert.Contains(t, audit.RuleNames(), "email")
+			if mode == "replace" {
+				assert.Equal(t, "blocked", audit.Attempts[0].Outcome)
+			}
+		}
+	}
+}
+
+func TestRealtimeConversationAuditWithoutRequestPlugins(t *testing.T) {
+	useAuditPolicy(t, `{"default_mode":"replace"}`)
+	session := newRealtimeSession(t)
+	require.NotNil(t, session.Realtime)
+	body, dropped := session.ClientEvent("session.update", []byte(`{"type":"session.update","session":{"instructions":"mail jane@example.com"}}`))
+	require.False(t, dropped)
+	assert.Equal(t, "mail [REDACTED]", gjson.GetBytes(body, "session.instructions").String())
+}
+
+func TestConversationAuditIdentifiesVideoWithoutPluginBinding(t *testing.T) {
+	useAuditPolicy(t, `{"default_mode":"audit"}`)
+	c := newContext(`{"prompt":"mail jane@example.org"}`, "default")
+	c.Request.URL.Path = "/v1/videos"
+	_, _, _, err := SubmitIngress(c, types.RelayFormatTask, "video")
+	require.Nil(t, err)
+	audit := ConversationAudit(c)
+	require.NotNil(t, audit)
+	assert.Equal(t, "openai_video", audit.Protocol)
+}
+
+func TestWholeChainDryRunAppliesChannelPrivacy(t *testing.T) {
+	useAuditPolicy(t, `{"default_mode":"off","profiles":[{"id":"mail","name":"Email","enabled":true,"channels":[9],"config":{"categories":["email"],"replies":true}}]}`)
+	reply := "mail reply@example.org"
+	result := DryRun(t.Context(), DryRunInput{Format: "openai", Model: "gpt", Channel: &jsplugin.TransformChannel{ID: 9, Type: 1}, Body: []byte(`{"messages":[{"content":"mail user@example.org"}]}`), Reply: &reply})
+	require.Nil(t, result.Failed)
+	require.Nil(t, result.Rejected)
+	assert.Equal(t, "mail [REDACTED]", gjson.GetBytes(result.Body, "messages.0.content").String())
+	assert.Equal(t, "mail ***", gjson.GetBytes(result.Reply, "text").String())
+}
+
+func TestConversationPrivacyRecordsOnlyAppliedChanges(t *testing.T) {
+	useAuditPolicy(t, `{"default_mode":"off","profiles":[{"id":"staff","name":"Staff","enabled":true,"global":true,"config":{"categories":["email"],"rules":[{"id":"label","pattern":"STAFF","replacement":"STAFF"},{"id":"internal-address","pattern":"staff@example[.]org"}],"replies":true,"finalCheck":"off"}}]}`)
+	c := newContext(`{"messages":[{"content":"STAFF"}]}`, "default")
+	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	require.Nil(t, apiErr)
+	audit := ConversationAudit(c)
+	require.NotNil(t, audit)
+	require.Len(t, audit.Findings, 1)
+	assert.Equal(t, "observed", audit.Findings[0].Action)
+	assert.Equal(t, "STAFF", gjson.GetBytes(storedBody(t, c), "messages.0.content").String())
+
+	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, types.RelayFormatOpenAI, info)
+	writeAnswer(c, chatAnswer("staff@example.org"))
+	finish()
+	assert.Equal(t, "***", gjson.Get(recorder.Body.String(), "choices.0.message.content").String())
+	audit = ConversationAudit(c)
+	require.NotNil(t, audit)
+	var rules []string
+	for _, f := range audit.Findings {
+		assert.Equal(t, "replaced", f.Action)
+		assert.Equal(t, 1, f.Count)
+		rules = append(rules, f.Rule)
+	}
+	assert.ElementsMatch(t, []string{"email", "internal-address"}, rules)
 }
 
 func TestTaskSubmissionStages(t *testing.T) {

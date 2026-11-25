@@ -20,11 +20,16 @@ import type { TFunction } from 'i18next'
 
 import { sensitiveDataCategories } from '@/lib/sensitive-data'
 
-import type { AuditMode, PrivacyHitAction } from './types'
+import type {
+  AuditMode,
+  PrivacyHitAction,
+  PrivacyScope,
+  ScopeException,
+} from './types'
 
 export const auditModeLabels = {
-  off: 'Audit off',
-  audit: 'Audit only',
+  off: 'Do not process',
+  audit: 'Record only',
   replace: 'Replace before sending',
   block: 'Block before sending',
 } satisfies Record<AuditMode, string>
@@ -73,4 +78,31 @@ export function privacyEvidenceKey(
   rule?: string
 ): string {
   return `${privacyEvidenceSource(role)}:${privacyCategoryKey(category, rule)}`
+}
+
+export const privacyScopes = {
+  account_group: 'Account group',
+  model: 'Model',
+  channel: 'Channel',
+  route_group: 'Routing group',
+} satisfies Record<PrivacyScope, string>
+
+export const builtInTypes = {
+  phone: 'Phone number',
+  email: 'Email address',
+  id_card: 'ID card number',
+  bank_card: 'Bank card number',
+  api_key: 'API key',
+  password: 'Labeled passwords',
+  ip: 'IP address',
+}
+
+export function strictestMode(
+  exceptions: ScopeException[],
+  fallback: AuditMode
+): AuditMode {
+  for (const mode of ['block', 'replace', 'audit', 'off'] as const) {
+    if (exceptions.some((item) => item.mode === mode)) return mode
+  }
+  return fallback
 }

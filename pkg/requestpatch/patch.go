@@ -7,6 +7,7 @@ package requestpatch
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -340,6 +341,117 @@ func Apply(body []byte, header http.Header, effects []Effect, protected func(nam
 	encoded.Grow(len(body))
 	document.encode(&encoded)
 	return encoded.Bytes(), nextHeader, nil
+}
+
+// ErrReplayConflict identifies a literal edit that retains masking from the
+// original approval and cannot be reapplied to a less restrictive view.
+var ErrReplayConflict = errors.New("approved ingress edit depends on previously masked input")
+
+// ReplayWrites reapplies an already validated sequence of ingress writes.
+// When a retry relaxes a policy, reviewed is the masked input originally
+// seen by the hooks. Advance both documents through the same operations so
+// that a move or an array insertion keeps subsequent pointer targets aligned.
+func ReplayWrites(original, reviewed []byte, writes []Operation, markers []string) ([]byte, error) {
+	if len(reviewed) == 0 {
+		body, _, err := Apply(original, nil, []Effect{{Type: EffectJSONPatch, Ops: writes}}, nil)
+		return body, err
+	}
+	restored, err := parseDocument(original)
+	if err != nil {
+		return nil, err
+	}
+	prior, err := parseDocument(reviewed)
+	if err != nil {
+		return nil, err
+	}
+	// A hook can read one field and write a derived literal into another,
+	// including a field that did not exist in either input.
+	maskedInputs := make(map[string]struct{})
+	collectMaskedInputs(restored, prior, markers, maskedInputs)
+	rawSize, priorSize := int64(len(original)), int64(len(reviewed))
+	for _, op := range writes {
+		if op.Op == "add" || op.Op == "replace" {
+			tokens, err := parsePointer(op.Path)
+			if err != nil {
+				return nil, err
+			}
+			literal, err := parseValue(op.Value)
+			if err != nil {
+				return nil, err
+			}
+			for input := range maskedInputs {
+				if containsText(literal, input) {
+					return nil, ErrReplayConflict
+				}
+			}
+			oldValue, _ := resolve(prior, tokens)
+			newValue, _ := resolve(restored, tokens)
+			if oldValue != nil && newValue != nil && !equal(oldValue, newValue) {
+				for _, marker := range markers {
+					if containsText(oldValue, marker) && containsText(literal, marker) {
+						return nil, ErrReplayConflict
+					}
+				}
+			}
+		}
+		restored, err = applyOperation(restored, op, &rawSize)
+		if err != nil {
+			return nil, err
+		}
+		prior, err = applyOperation(prior, op, &priorSize)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var out bytes.Buffer
+	restored.encode(&out)
+	return out.Bytes(), nil
+}
+
+// Collect the complete reviewed value of each string that privacy actually
+// changed. An unrelated literal may contain the same marker. If a source was
+// masked in its entirety, even that bare marker is ambiguous on a relaxed retry.
+func collectMaskedInputs(original, reviewed *node, markers []string, inputs map[string]struct{}) {
+	if original.kind != reviewed.kind {
+		return
+	}
+	if reviewed.kind == 0 {
+		if reviewed.raw == original.raw || !strings.HasPrefix(reviewed.raw, `"`) || !strings.HasPrefix(original.raw, `"`) {
+			return
+		}
+		text := gjson.Parse(reviewed.raw).Str
+		if text != gjson.Parse(original.raw).Str {
+			for _, marker := range markers {
+				if marker != "" && strings.Contains(text, marker) {
+					inputs[text] = struct{}{}
+					break
+				}
+			}
+		}
+		return
+	}
+	for i, child := range reviewed.values {
+		j := i
+		if reviewed.kind == '{' && (i >= len(original.keys) || original.keys[i] != reviewed.keys[i]) {
+			j = original.member(reviewed.keys[i])
+		}
+		if j >= 0 && j < len(original.values) {
+			collectMaskedInputs(original.values[j], child, markers, inputs)
+		}
+	}
+}
+
+// Only JSON string values can carry a text mask; match their decoded text.
+func containsText(value *node, marker string) bool {
+	if value.kind == 0 {
+		return strings.HasPrefix(value.raw, `"`) && strings.Contains(gjson.Parse(value.raw).Str, marker)
+	}
+	for _, child := range value.values {
+		if containsText(child, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // hopByHopHeaders are the RFC 9110 connection-specific headers.

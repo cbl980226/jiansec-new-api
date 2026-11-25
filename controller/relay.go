@@ -212,6 +212,20 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
+		changed, steps, record, privacyErr := requestplugin.SelectedPrivacyIngress(c, channel.Id)
+		relayInfo.RequestPluginSteps = append(relayInfo.RequestPluginSteps, steps...)
+		relayInfo.RequestPluginRecord = append(relayInfo.RequestPluginRecord, record...)
+		if privacyErr != nil {
+			newAPIError = privacyErr
+			break
+		}
+		if changed {
+			relayInfo.Request, err = helper.GetAndValidateRequest(c, relayFormat)
+			if err != nil {
+				newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+				break
+			}
+		}
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
 			break

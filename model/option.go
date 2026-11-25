@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -236,6 +237,34 @@ func SyncOptions(frequency int) {
 	}
 }
 
+func parseConversationAuditPolicy(value string) (*operation_setting.ConversationAuditPolicy, error) {
+	policy, err := operation_setting.ParseConversationAuditPolicy(value)
+	if err != nil {
+		return nil, err
+	}
+	if policy.Version == 1 && len(policy.Profiles) == 0 {
+		// The previous audit policy already used the seven built-ins and one
+		// action per account group. Its exceptions are prepared by the parser.
+		policy.Version = 2
+		policy.Groups = nil
+		policy.ChannelProfileOrder = nil
+	}
+	for i := range policy.Profiles {
+		profile := &policy.Profiles[i]
+		config, err := conversationprivacy.ValidateConfig(profile.Config)
+		if err != nil {
+			return nil, common.NewMessage("Invalid configuration for redaction profile {{name}}: {{error}}", map[string]any{"name": profile.Name, "error": err.Error()})
+		}
+		profile.Config = config
+	}
+	if policy.Version == 1 && len(policy.Profiles) == 1 {
+		if unified := unifiedRedactionPolicy(policy, true); unified != nil {
+			return unified, nil
+		}
+	}
+	return policy, nil
+}
+
 func validateOptionValue(key string, value string) error {
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
@@ -283,7 +312,7 @@ func validateOptionValue(key string, value string) error {
 		return operation_setting.ValidateConversationRetentionDays(value)
 	}
 	if key == operation_setting.ConversationAuditPolicyOption {
-		_, err := operation_setting.ParseConversationAuditPolicy(value)
+		_, err := parseConversationAuditPolicy(value)
 		return err
 	}
 	if key == "MaxTokenAutoGroups" {
@@ -407,9 +436,11 @@ func updateOptionMap(key string, value string) (err error) {
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
 	if key == operation_setting.ConversationAuditPolicyOption {
-		if err := operation_setting.LoadConversationAuditPolicy(value); err != nil {
+		policy, err := parseConversationAuditPolicy(value)
+		if err != nil {
 			return err
 		}
+		operation_setting.SetConversationAuditPolicy(policy)
 	}
 	common.OptionMap[key] = value
 

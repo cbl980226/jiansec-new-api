@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -364,9 +365,14 @@ func InitResources() error {
 		if err := model.MigrateRetiredFrontendOptions(); err != nil {
 			common.SysError(common.LogText("failed to migrate retired frontend options: %s", err.Error()))
 		}
+		if err := model.MigrateConversationRedaction(); err != nil {
+			return fmt.Errorf("migrate conversation redaction: %w", err)
+		}
 		if err := model.MigrateSensitiveWords(); err != nil {
 			common.SysError(common.LogText("failed to migrate sensitive words: %s", err.Error()))
 		}
+	} else if err := model.CheckConversationRedactionMigration(); err != nil {
+		return err
 	}
 	model.InitOptionMap()
 

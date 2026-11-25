@@ -71,7 +71,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 			default:
 			}
 		}
-	})
+	}, retention.Audit)
 	if plugins != nil {
 		// The consume log reads what the plugins did once the session ends.
 		defer plugins.Close(info)

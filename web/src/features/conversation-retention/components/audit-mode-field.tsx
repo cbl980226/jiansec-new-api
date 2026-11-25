@@ -16,10 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Label } from '@/components/ui/label'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 
 import { auditModeLabels } from '../audit-policy'
@@ -31,55 +29,18 @@ export function AuditModeField(props: {
   onChange: (mode: AuditMode) => void
 }) {
   const { t } = useTranslation()
-  const id = useId()
-  const actionId = useId()
-  const protect = props.value === 'replace' || props.value === 'block'
   return (
-    <fieldset className='min-w-0 space-y-2'>
-      <legend className='text-sm font-medium break-all'>{props.label}</legend>
-      <div className='flex flex-wrap items-center gap-2'>
-        <Label htmlFor={id}>{t('Mode')}</Label>
-        <NativeSelect
-          id={id}
-          value={protect ? 'protect' : props.value}
-          onChange={(e) =>
-            props.onChange(
-              e.target.value === 'protect'
-                ? 'block'
-                : (e.target.value as 'audit' | 'off')
-            )
-          }
-        >
-          <NativeSelectOption value='off'>
-            {t(auditModeLabels.off)}
-          </NativeSelectOption>
-          <NativeSelectOption value='audit'>
-            {t(auditModeLabels.audit)}
-          </NativeSelectOption>
-          <NativeSelectOption value='protect'>
-            {t('Protection')}
-          </NativeSelectOption>
-        </NativeSelect>
-        {protect && (
-          <>
-            <Label htmlFor={actionId}>{t('Action')}</Label>
-            <NativeSelect
-              id={actionId}
-              value={props.value}
-              onChange={(e) =>
-                props.onChange(e.target.value as 'block' | 'replace')
-              }
-            >
-              <NativeSelectOption value='block'>
-                {t(auditModeLabels.block)}
-              </NativeSelectOption>
-              <NativeSelectOption value='replace'>
-                {t(auditModeLabels.replace)}
-              </NativeSelectOption>
-            </NativeSelect>
-          </>
-        )}
-      </div>
-    </fieldset>
+    <NativeSelect
+      aria-label={props.label}
+      value={props.value}
+      className='max-w-full shrink-0 [&_select]:h-9'
+      onChange={(event) => props.onChange(event.target.value as AuditMode)}
+    >
+      {Object.entries(auditModeLabels).map(([value, label]) => (
+        <NativeSelectOption key={value} value={value}>
+          {t(label)}
+        </NativeSelectOption>
+      ))}
+    </NativeSelect>
   )
 }

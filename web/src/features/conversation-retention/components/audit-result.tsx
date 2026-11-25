@@ -177,12 +177,15 @@ export function AuditResult(
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const findings = props.audit.findings ?? []
   const attempts = props.audit.attempts ?? []
-  const inputSources = new Map<string, AuditFinding[]>()
+  const findingSources = new Map<string, AuditFinding[]>()
   for (const finding of findings) {
-    const source = privacyEvidenceSource(finding.role)
-    const entries = inputSources.get(source) ?? []
+    let source: string = privacyEvidenceSource(finding.role)
+    if (finding.path === 'reply') source = 'reply'
+    if (finding.path === 'egress' || finding.path.startsWith('egress/'))
+      {source = 'egress'}
+    const entries = findingSources.get(source) ?? []
     entries.push(finding)
-    inputSources.set(source, entries)
+    findingSources.set(source, entries)
   }
   const inputCategories = new Set(
     findings.map((finding) =>
@@ -203,11 +206,21 @@ export function AuditResult(
   const hasMatches = Boolean(
     allFindings.length ||
     props.audit.omitted_findings ||
+    props.audit.matched_categories?.length ||
     attempts.some(
       (attempt) =>
-        attempt.omitted_findings || attempt.content_status === 'matched'
+        attempt.omitted_findings ||
+        attempt.matched_categories?.length ||
+        attempt.content_status === 'matched'
     )
   )
+  if (props.audit.mode === 'off' && !hasMatches) {
+    return (
+      <p className='text-muted-foreground text-xs'>
+        {t('No audit inspection was recorded.')}
+      </p>
+    )
+  }
   const unchecked = attempts.some(
     (attempt) =>
       attempt.content_status === 'unchecked' ||
@@ -316,9 +329,9 @@ export function AuditResult(
           </p>
         )}
       </section>
-      {(inputSources.size > 0 || Boolean(props.audit.omitted_findings)) && (
+      {(findingSources.size > 0 || Boolean(props.audit.omitted_findings)) && (
         <div className='space-y-3 border-t pt-3'>
-          {[...inputSources.entries()].map(([source, entries]) => {
+          {[...findingSources.entries()].map(([source, entries]) => {
             const number = formatNumber(
               entries.reduce((sum, finding) => sum + finding.count, 0),
               locale
@@ -326,6 +339,12 @@ export function AuditResult(
             let title = t('Matches in request input ({{number}})', { number })
             if (source === 'user') {
               title = t('Matches in user messages ({{number}})', { number })
+            }
+            if (source === 'reply') {
+              title = t('Matches in model replies ({{number}})', { number })
+            }
+            if (source === 'egress') {
+              title = t('Matches in outbound content ({{number}})', { number })
             }
             if (source === 'tool') {
               title = t('Matches in tool results ({{number}})', { number })
@@ -335,7 +354,9 @@ export function AuditResult(
                 key={source}
                 findings={entries}
                 title={title}
-                events={props}
+                events={
+                  source === 'reply' || source === 'egress' ? undefined : props
+                }
               />
             )
           })}

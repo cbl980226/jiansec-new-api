@@ -44,12 +44,7 @@ export function RetentionFields() {
   )
   return (
     <>
-      <p className='text-muted-foreground mb-4 text-sm'>
-        {t(
-          'Expired records and bodies are cleaned up hourly according to their retention periods.'
-        )}
-      </p>
-      <div className='grid min-w-0 gap-4 sm:grid-cols-2'>
+      <div className='divide-y'>
         {(['retention_days', 'body_retention_days'] as const).map((name) => (
           <FormField
             key={name}
@@ -70,12 +65,21 @@ export function RetentionFields() {
               },
             }}
             render={({ field }) => (
-              <FormItem className='min-w-0'>
-                <FormLabel>
-                  {name === 'retention_days'
-                    ? t('Request records and metadata')
-                    : t('Request and response bodies')}
-                </FormLabel>
+              <FormItem className='grid min-w-0 gap-2 py-3 first:pt-0 sm:grid-cols-[minmax(0,1fr)_9rem] sm:items-center'>
+                <div className='min-w-0'>
+                  <FormLabel>
+                    {name === 'retention_days'
+                      ? t('Audit record retention')
+                      : t('Conversation body retention')}
+                  </FormLabel>
+                  <p className='text-muted-foreground mt-1 text-xs'>
+                    {name === 'retention_days'
+                      ? t(
+                          'Request time, model, matched rules and handling results.'
+                        )
+                      : t('User input and model replies.')}
+                  </p>
+                </div>
                 <InputGroup>
                   <FormControl>
                     <InputGroupInput
@@ -90,12 +94,17 @@ export function RetentionFields() {
                     <FormDescription>{t('days')}</FormDescription>
                   </InputGroupAddon>
                 </InputGroup>
-                <FormMessage />
+                <FormMessage className='sm:col-span-2' />
               </FormItem>
             )}
           />
         ))}
       </div>
+      <p className='text-muted-foreground mt-1 text-xs'>
+        {t(
+          'Choose 1–3650 days. Body retention cannot exceed record retention.'
+        )}
+      </p>
     </>
   )
 }

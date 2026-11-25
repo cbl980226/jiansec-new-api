@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"gorm.io/gorm"
 )
 
@@ -177,6 +179,25 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, policyURL, userToken, "").Code)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPut, policyURL, userToken, originalPolicy).Code)
 
+	t.Run("reply masking is independent of request action", func(t *testing.T) {
+		const profile = `{"version":2,"default_mode":"off","categories":[],"rules":[{"name":"reply-token","pattern":"^hi$","category":"custom"}],"mask_replies":true,"final_check":"reject","replacement":"***","exceptions":[]}`
+		saved := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, profile)
+		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+		result := h.post(t, "/v1/chat/completions", relayTestBody)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		require.Equal(t, "***", gjson.Get(result.body, "choices.0.message.content").String())
+		for _, query := range []string{"", "?mode=off"} {
+			hits := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/privacy-hits"+query, adminToken, "")
+			require.Equal(t, http.StatusOK, hits.Code, hits.Body.String())
+			entry := gjson.GetBytes(hits.Body.Bytes(), `data.items.#(action=="replaced")`)
+			require.Equal(t, "off", entry.Get("mode").String())
+			assert.JSONEq(t, `["reply-token"]`, entry.Get("rules").Raw)
+		}
+		detail := latestConversationAuditDetail(t, api, adminToken)
+		assert.Equal(t, "replaced", detail.Get(`audit.findings.#(rule=="reply-token").action`).String())
+		assert.NotEqual(t, "not_sent", detail.Get("audit.attempts.0.outcome").String())
+	})
+
 	t.Run("dashboard_session_policy_access", func(t *testing.T) {
 		root := model.User{Username: "audit-settings-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "audit-test"}
 		require.NoError(t, model.DB.Create(&root).Error)
@@ -191,7 +212,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, denied.Code)
 			assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED")
 		}
-		const policy = `{"default_mode":"audit","groups":{},"rules":[]}`
+		const policy = `{"version":2,"default_mode":"audit","categories":["phone","email","id_card","bank_card","api_key","password","ip"],"rules":[],"mask_replies":false,"final_check":"reject","replacement":"[REDACTED]","exceptions":[]}`
 		saved := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
 		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
 		const optionURL = "/api/option/"
@@ -222,7 +243,9 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 		assert.JSONEq(t, string(periods), gjson.GetBytes(retained.Body.Bytes(), "data").Raw)
 		saved = conversationAPIRequest(t, api, http.MethodGet, policyURL, adminToken, "")
 		require.Equal(t, http.StatusOK, saved.Code)
-		assert.JSONEq(t, policy, gjson.GetBytes(saved.Body.Bytes(), "data").Raw)
+		expected, err := sjson.Set(policy, "groups", map[string]string{})
+		require.NoError(t, err)
+		assert.JSONEq(t, expected, gjson.GetBytes(saved.Body.Bytes(), "data").Raw)
 	})
 
 	for _, tc := range []struct {
@@ -234,7 +257,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 		{"block", "block", `{"default":"off"}`, "blocked"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			policy := fmt.Sprintf(`{"default_mode":%q,"groups":%s,"rules":%s}`, tc.defaultMode, tc.groups, rules)
+			policy := fmt.Sprintf(`{"default_mode":%q,"groups":%s,"rules":%s,"profiles":[]}`, tc.defaultMode, tc.groups, rules)
 			response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
 			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 			if tc.mode == "audit" {
@@ -244,7 +267,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, rejected.Code, rejected.Body.String())
 				current := conversationAPIRequest(t, api, http.MethodGet, policyURL, adminToken, "")
 				require.Equal(t, http.StatusOK, current.Code)
-				assert.JSONEq(t, policy, gjson.GetBytes(current.Body.Bytes(), "data").Raw)
+				assert.JSONEq(t, gjson.GetBytes(response.Body.Bytes(), "data").Raw, gjson.GetBytes(current.Body.Bytes(), "data").Raw)
 			}
 			h.upstream.reset()
 			result := h.post(t, "/v1/chat/completions", ticket)
@@ -470,8 +493,74 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 		assert.Equal(t, "unknown", attempts[0].Get("outcome").String())
 		assert.Equal(t, "unchecked", attempts[0].Get("content_status").String())
 		assert.Equal(t, "sent", attempts[1].Get("outcome").String())
-		assert.Equal(t, "unchecked", attempts[1].Get("content_status").String())
+		assert.Equal(t, "matched", attempts[1].Get("content_status").String(), "the outgoing Claude request is inspected on the retry")
 	})
+}
+
+// Exercise the real retry loop: the second channel must receive its own policy's
+// representation, including when the first channel already received masked text.
+func TestUnifiedConversationPrivacyAcrossChannelRetry(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	previous := operation_setting.GetConversationAuditPolicy()
+	oldRetries := common.RetryTimes
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous); common.RetryTimes = oldRetries })
+	common.RetryTimes = 1
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", h.userID).Update("group", "research").Error)
+	primary := h.newChannel(constant.ChannelTypeOpenAI, "primary-test-key")
+	priority := int64(10)
+	primary.Priority = &priority
+	h.install(t, primary)
+	backup := h.newChannel(constant.ChannelTypeOpenAI, "secondary-test-key")
+	require.NoError(t, backup.Insert())
+	model.InitChannelCache()
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, req capturedRequest) {
+		if attempt == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":{"message":"upstream temporarily unavailable","type":"upstream_error"}}`)
+			return
+		}
+		writeChat(w, req)
+	}
+	const phone = "13800138000"
+	const mask = "[CONTACT]"
+	for _, tc := range []struct {
+		name          string
+		external      int
+		first, second string
+	}{
+		{"external primary", primary.Id, mask, phone},
+		{"external backup", backup.Id, phone, mask},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := fmt.Sprintf(`{"version":2,"default_mode":"block","categories":["phone"],"replacement":"[CONTACT]","final_check":"reject","exceptions":[{"scope":"account_group","value":"research","mode":"audit"},{"scope":"channel","value":"%d","mode":"replace"}]}`, tc.external)
+			saved := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, policy)
+			require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+			h.upstream.reset()
+			result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", phone, 1))
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			requests := h.upstream.captured()
+			require.Len(t, requests, 2)
+			assert.Equal(t, tc.first, gjson.Get(requests[0].Body, "messages.0.content").String())
+			assert.Equal(t, tc.second, gjson.Get(requests[1].Body, "messages.0.content").String())
+			attempts := latestConversationAuditDetail(t, api, admin).Get("audit.attempts").Array()
+			require.Len(t, attempts, 2)
+			for i, channelID := range []int{primary.Id, backup.Id} {
+				attempt := attempts[i]
+				assert.EqualValues(t, channelID, attempt.Get("channel_id").Int())
+				assert.EqualValues(t, 2, attempt.Get("policy_version").Int())
+				assert.Equal(t, "research", attempt.Get(`matched_exceptions.#(scope=="account_group").value`).String())
+				if channelID == tc.external {
+					assert.Equal(t, "replace", attempt.Get("mode").String())
+					assert.Len(t, attempt.Get("matched_exceptions").Array(), 2)
+				} else {
+					assert.Equal(t, "audit", attempt.Get("mode").String())
+					assert.Len(t, attempt.Get("matched_exceptions").Array(), 1)
+				}
+			}
+		})
+	}
 }
 
 func latestConversationAuditDetail(t *testing.T, api http.Handler, adminToken string) gjson.Result {
@@ -753,6 +842,69 @@ func TestConversationRetentionAdminManagement(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/cleanup/"+queued.Data.TaskID, userToken, "").Code)
 }
 
+func TestImagePrivacyHitRetainsOnlyEvidence(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	const policyURL = "/api/conversation-retention/audit-policy"
+	previous := conversationAPIRequest(t, api, http.MethodGet, policyURL, admin, "")
+	require.Equal(t, http.StatusOK, previous.Code, previous.Body.String())
+	t.Cleanup(func() {
+		policy := gjson.GetBytes(previous.Body.Bytes(), "data").Raw
+		assert.Equal(t, http.StatusOK, conversationAPIRequest(t, api, http.MethodPut, policyURL, admin, policy).Code)
+	})
+	saved := conversationAPIRequest(t, api, http.MethodPut, policyURL, admin, `{"default_mode":"block","groups":{},"rules":[]}`)
+	require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+	const path = "/v1/images/generations"
+	h.post(t, path, fmt.Sprintf(`{"model":%q,"prompt":"Paint a quiet garden"}`, relayTestModel))
+	const address = "owner@example.test"
+	prompt := "Draw a card for " + address
+	generated := h.post(t, path, fmt.Sprintf(`{"model":%q,"prompt":%q}`, relayTestModel, prompt))
+	require.GreaterOrEqual(t, generated.status, http.StatusBadRequest, generated.body)
+	const fileContents = "private-image-bytes"
+	contentType, body := multipartRequest(t, map[string]string{"model": relayTestModel, "prompt": prompt},
+		formFile{field: "image", filename: "card.png", contentType: "image/png", content: []byte(fileContents)})
+	edited := h.send(t, "/v1/images/edits", contentType, body)
+	require.GreaterOrEqual(t, edited.status, http.StatusBadRequest, edited.body)
+	hits := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/privacy-hits", admin, "")
+	require.Equal(t, http.StatusOK, hits.Code, hits.Body.String())
+	rows := gjson.GetBytes(hits.Body.Bytes(), "data.items").Array()
+	require.Len(t, rows, 2)
+	for _, row := range rows {
+		assert.Equal(t, "openai_image", row.Get("protocol").String())
+		assert.Equal(t, "blocked", row.Get("action").String())
+		assert.JSONEq(t, `["email"]`, row.Get("rules").Raw)
+		detail := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records/"+row.Get("id").String(), admin, "")
+		require.Equal(t, http.StatusOK, detail.Code, detail.Body.String())
+		assert.JSONEq(t, "[]", gjson.GetBytes(detail.Body.Bytes(), "data.input").Raw)
+		assert.JSONEq(t, "[]", gjson.GetBytes(detail.Body.Bytes(), "data.output").Raw)
+		assert.NotContains(t, detail.Body.String(), address)
+		assert.NotContains(t, detail.Body.String(), fileContents)
+	}
+	records := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records", admin, "")
+	require.Equal(t, http.StatusOK, records.Code)
+	assert.EqualValues(t, 2, gjson.GetBytes(records.Body.Bytes(), "data.total").Int())
+	t.Run("replacement reaches image upstream and lists the rule", func(t *testing.T) {
+		const configured = `{"version":2,"default_mode":"replace","categories":["phone"],"rules":[],"final_check":"reject","replacement":"[PHONE]","exceptions":[]}`
+		resp := conversationAPIRequest(t, api, http.MethodPut, policyURL, admin, configured)
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		h.upstream.reset()
+		h.upstream.respond = respondWith(http.StatusOK, "application/json", `{"created":1,"data":[{"url":"https://example.test/generated.png"}]}`)
+		result := h.post(t, path, fmt.Sprintf(`{"model":%q,"prompt":"Make a card for 13800138000"}`, relayTestModel))
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		sent := h.upstream.captured()
+		require.Len(t, sent, 1)
+		assert.Equal(t, "Make a card for [PHONE]", gjson.Get(sent[0].Body, "prompt").String())
+		hits := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/privacy-hits", admin, "")
+		require.Equal(t, http.StatusOK, hits.Code)
+		replaced := gjson.GetBytes(hits.Body.Bytes(), `data.items.#(action=="replaced")`)
+		assert.Equal(t, "openai_image", replaced.Get("protocol").String())
+		assert.JSONEq(t, `["phone"]`, replaced.Get("rules").Raw)
+		assert.NotContains(t, hits.Body.String(), "13800138000")
+	})
+
+}
+
 func TestConversationPrivacyHitDashboard(t *testing.T) {
 	h := newRelayHarness(t)
 	api, admin, user := newConversationAdminAPI(t, h)
@@ -762,7 +914,13 @@ func TestConversationPrivacyHitDashboard(t *testing.T) {
 	require.NoError(t, model.CreateConversationRecord(&record, content))
 	record.ID = 0
 	record.CreatedAt = 11
-	content.Audit = &types.ConversationAudit{Mode: "replace", Findings: []types.ConversationAuditFinding{{Category: "ipv4", Count: 1, Action: "replaced"}}}
+	content.Audit = &types.ConversationAudit{
+		Mode: "replace", Findings: []types.ConversationAuditFinding{{Category: "ipv4", Rule: "ipv4", Count: 1, Action: "replaced"}},
+		Attempts: []types.ConversationAuditAttempt{{Findings: []types.ConversationAuditFinding{
+			{Category: "ipv4", Rule: "internal-host", Count: 1, Action: "replaced"},
+			{Category: "ipv4", Rule: "ipv4", Count: 1, Action: "replaced"},
+		}}},
+	}
 	require.NoError(t, model.CreateConversationRecord(&record, content))
 	list := conversationAPIRequest(t, api, http.MethodGet, hits, admin, "")
 	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
@@ -776,9 +934,10 @@ func TestConversationPrivacyHitDashboard(t *testing.T) {
 	assert.Equal(t, "replace", row.Get("mode").String())
 	assert.Equal(t, "replaced", row.Get("action").String())
 	assert.JSONEq(t, `["ip"]`, row.Get("categories").Raw)
+	assert.JSONEq(t, `["ipv4","internal-host"]`, row.Get("rules").Raw)
 	assert.False(t, row.Get("input").Exists())
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, hits, user, "").Code)
-	for _, invalid := range []string{"?category=unsupported", "?mode=off", "?p=0", "?start_timestamp=3&end_timestamp=2"} {
+	for _, invalid := range []string{"?category=unsupported", "?mode=unsupported", "?p=0", "?start_timestamp=3&end_timestamp=2"} {
 		assert.Equal(t, http.StatusBadRequest, conversationAPIRequest(t, api, http.MethodGet, hits+invalid, admin, "").Code)
 	}
 	list = conversationAPIRequest(t, api, http.MethodGet, hits+"?username=someone-else", admin, "")
@@ -837,18 +996,22 @@ func TestConversationAuditSettingsCommitPolicyAndRetentionTogether(t *testing.T)
 		require.NoError(t, operation_setting.LoadConversationAuditPolicy(string(previousAudit)))
 	})
 	const path = "/api/conversation-retention/audit-settings"
-	const valid = `{"policy":{"default_mode":"off","groups":{},"rules":[]},"retention":{"retention_days":40,"body_retention_days":8}}`
+	const valid = `{"policy":{"version":2,"default_mode":"off","categories":[],"rules":[],"mask_replies":true,"final_check":"reject","replacement":"[MASK]","exceptions":[{"scope":"channel","value":"10","mode":"block"}]},"retention":{"retention_days":40,"body_retention_days":8}}`
 	response := conversationAPIRequest(t, api, http.MethodPut, path, adminToken, valid)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &envelope))
-	assert.JSONEq(t, valid, string(envelope.Data))
+	assert.JSONEq(t, "{}", gjson.GetBytes(envelope.Data, "policy.groups").Raw, "older forms enumerate the group map")
+	canonical, err := sjson.DeleteBytes(envelope.Data, "policy.groups")
+	require.NoError(t, err)
+	assert.JSONEq(t, valid, string(canonical))
 	for _, invalid := range []string{
 		strings.Replace(valid, `"body_retention_days":8`, `"body_retention_days":41`, 1),
 		strings.Replace(valid, `"body_retention_days":8`, `"body_retention_days":0`, 1),
 		strings.Replace(valid, `"default_mode":"off"`, `"default_mode":"bad"`, 1),
+		strings.Replace(valid, `"version":2`, `"version":-1`, 1),
 		`{"policy":{"default_mode":"audit"}}`,
 	} {
 		response = conversationAPIRequest(t, api, http.MethodPut, path, adminToken, invalid)
@@ -857,9 +1020,65 @@ func TestConversationAuditSettingsCommitPolicyAndRetentionTogether(t *testing.T)
 	response = conversationAPIRequest(t, api, http.MethodGet, path, adminToken, "")
 	require.Equal(t, http.StatusOK, response.Code)
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &envelope))
-	assert.JSONEq(t, valid, string(envelope.Data))
+	canonical, err = sjson.DeleteBytes(envelope.Data, "policy.groups")
+	require.NoError(t, err)
+	assert.JSONEq(t, valid, string(canonical))
+	// Both clients return all fields from GET. The old form edits groups;
+	// the unified form edits exceptions and carries the untouched group map.
+	put := func(body []byte) gjson.Result {
+		saved := conversationAPIRequest(t, api, http.MethodPut, path, adminToken, string(body))
+		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+		return gjson.GetBytes(saved.Body.Bytes(), "data")
+	}
+	old, err := sjson.SetBytes(envelope.Data, "policy.groups.research", "replace")
+	require.NoError(t, err)
+	updated := put(old)
+	assert.Equal(t, "replace", updated.Get("policy.groups.research").String())
+	assert.Equal(t, "replace", updated.Get(`policy.exceptions.#(scope=="account_group").mode`).String())
+	assert.Equal(t, "block", updated.Get(`policy.exceptions.#(scope=="channel").mode`).String())
+	assert.True(t, updated.Get("policy.mask_replies").Bool())
+	assert.Equal(t, "[MASK]", updated.Get("policy.replacement").String())
+	newer, err := sjson.Set(updated.Raw, "policy.exceptions.1.mode", "audit")
+	require.NoError(t, err)
+	updated = put([]byte(newer))
+	assert.Equal(t, "audit", updated.Get("policy.groups.research").String())
+
+	// A form opened before upgrade submits its old off/empty policy even
+	// when only the retention period was edited. It must not erase a newly
+	// migrated global replacement, including when no original rules existed.
+	migrated, err := sjson.Set(valid, "policy.default_mode", "replace")
+	require.NoError(t, err)
+	migrated, err = sjson.Set(migrated, "policy.rules", []map[string]string{{"name": "staff", "category": "custom", "pattern": "EMP-[0-9]+", "replacement": "[ID]"}})
+	require.NoError(t, err)
+	expected := put([]byte(migrated))
+	const stale = `{"policy":{"default_mode":"off","groups":{},"rules":[]},"retention":{"retention_days":41,"body_retention_days":9}}`
+	rejected := conversationAPIRequest(t, api, http.MethodPut, path, adminToken, stale)
+	require.Equal(t, http.StatusConflict, rejected.Code, rejected.Body.String())
+	fresh := conversationAPIRequest(t, api, http.MethodGet, path, adminToken, "")
+	require.Equal(t, http.StatusOK, fresh.Code)
+	assert.JSONEq(t, expected.Raw, gjson.GetBytes(fresh.Body.Bytes(), "data").Raw)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, path, userToken, "").Code)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPut, path, userToken, valid).Code)
+	t.Run("saving retention preserves a migrated detector and its ordered replacements", func(t *testing.T) {
+		const migratedChain = `{"default_mode":"off","profiles":[{"id":"chain","name":"Chain","enabled":true,"global":true,"config":{"categories":[],"finalCheck":"off","rules":[{"pattern":"ID-[0-9]+","replacement":"INTERNAL"},{"pattern":"INTERNAL","replacement":"[PRIVATE]"}]}}]}`
+		require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: migratedChain}))
+		current := conversationAPIRequest(t, api, http.MethodGet, path, adminToken, "")
+		require.Equal(t, http.StatusOK, current.Code, current.Body.String())
+		legacy := gjson.GetBytes(current.Body.Bytes(), "data")
+		require.EqualValues(t, 1, legacy.Get("policy.version").Int())
+		assert.JSONEq(t, "{}", legacy.Get("policy.groups").Raw)
+		edited, err := sjson.Set(legacy.Raw, "retention.body_retention_days", 5)
+		require.NoError(t, err)
+		updated := put([]byte(edited))
+		assert.EqualValues(t, 5, updated.Get("retention.body_retention_days").Int())
+		h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+		result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "ID-123", 1))
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		sent := h.upstream.captured()
+		require.Len(t, sent, 1)
+		assert.Equal(t, "[PRIVATE]", gjson.Get(sent[0].Body, "messages.0.content").String())
+	})
+
 }
 
 func TestConversationRetentionHTTPProtocolMatrix(t *testing.T) {

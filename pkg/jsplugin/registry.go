@@ -390,8 +390,9 @@ type UsageFieldSchema struct {
 }
 
 type LoadedPlugin struct {
-	Meta   Meta
-	Engine *Engine
+	builtinTextProcessor bool
+	Meta                 Meta
+	Engine               *Engine
 }
 
 // UsesSubmitEventDelta reports whether SSE submissions go through

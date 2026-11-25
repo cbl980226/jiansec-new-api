@@ -148,19 +148,18 @@ export function RecordContent(props: {
   if (captureError === 'capture') {
     captureError = t('Failed to capture conversation content')
   }
-  const auditEvidence =
-    props.record.audit && props.record.audit.mode !== 'off' ? (
-      <AuditResult
-        audit={props.record.audit}
-        available={availableCategories}
-        onHover={setHoveredCategory}
-        onFocus={setFocusedCategory}
-      />
-    ) : (
-      <p className='text-muted-foreground text-xs'>
-        {t('No audit inspection was recorded.')}
-      </p>
-    )
+  const auditEvidence = props.record.audit ? (
+    <AuditResult
+      audit={props.record.audit}
+      available={availableCategories}
+      onHover={setHoveredCategory}
+      onFocus={setFocusedCategory}
+    />
+  ) : (
+    <p className='text-muted-foreground text-xs'>
+      {t('No audit inspection was recorded.')}
+    </p>
+  )
   const requestInformation = (
     <Collapsible open={showMetadata} onOpenChange={setShowMetadata}>
       <CollapsibleTrigger

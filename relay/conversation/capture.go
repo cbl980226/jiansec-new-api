@@ -46,7 +46,7 @@ func New(c *gin.Context, protocol string) *Capture {
 	r := &Capture{record: model.ConversationRecord{
 		RequestID: c.GetString(common.RequestIdKey), UserID: c.GetInt("id"), Username: c.GetString("username"),
 		TokenID: c.GetInt("token_id"), TokenName: c.GetString("token_name"), CreatedAt: now, Protocol: protocol,
-		Model: common.GetContextKeyString(c, constant.ContextKeyOriginalModel), ResponseStatus: "unknown",
+		Model: common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
 	}}
 	if r.record.RequestID == "" {
 		r.record.RequestID = common.NewRequestId()
@@ -127,6 +127,11 @@ func (r *Capture) Fail(stage string) {
 	}
 }
 
+// SetAudit attaches the completed policy evidence for this request.
+func (r *Capture) SetAudit(audit *types.ConversationAudit) {
+	r.audit = audit
+}
+
 // Finish queues only the bounded record; database or notification failure cannot change the reply.
 func (r *Capture) Finish(status int, stream bool) {
 	if r == nil || r.finished {
@@ -138,11 +143,11 @@ func (r *Capture) Finish(status int, stream bool) {
 	if status >= 400 {
 		r.record.ResponseStatus = "error"
 	}
-	if !stream && r.record.ResponseStatus == "unknown" {
+	if r.record.ResponseStatus == "" {
 		r.record.ResponseStatus = "complete"
-	}
-	if stream && r.record.ResponseStatus == "unknown" {
-		r.record.ResponseStatus = "interrupted"
+		if stream {
+			r.record.ResponseStatus = "interrupted"
+		}
 	}
 	r.record.Truncated = r.in.truncated || r.out.truncated
 	var inputRanges map[string]types.ConversationPartRanges
@@ -230,6 +235,21 @@ func (w *responseWriter) finish() {
 	w.capture.Finish(w.Status(), w.streaming)
 }
 
+// AuditEvidence retains just the policy evidence on routes without a transcript.
+func AuditEvidence(c *gin.Context) {
+	c.Next()
+	audit := requestplugin.ConversationAudit(c)
+	if !audit.HasFindings() {
+		return
+	}
+	r := New(c, audit.Protocol)
+	r.audit = audit
+	// A status code is visible here, but the response body was never observed.
+	r.record.ResponseStatus = "unknown"
+	stream := strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream")
+	r.Finish(c.Writer.Status(), stream)
+}
+
 // Middleware observes supported text endpoints after authentication and before ingress.
 func Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -245,7 +265,7 @@ func Middleware() gin.HandlerFunc {
 		case strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent"):
 			protocol = "gemini"
 		default:
-			c.Next()
+			AuditEvidence(c)
 			return
 		}
 		if c.GetHeader("Upgrade") != "" {
@@ -283,9 +303,10 @@ func Middleware() gin.HandlerFunc {
 		c.Writer = writer
 		c.Next()
 		r.audit = requestplugin.ConversationAudit(c)
-		if r.audit != nil && len(r.audit.Attempts) == 0 {
-			// Every adaptor call records an attempt, including unobserved
-			// transports. An empty list means the relay stopped locally.
+		_, tracked := common.GetContextKey(c, constant.ContextKeyConversationAudit)
+		if tracked && r.audit != nil && len(r.audit.Attempts) == 0 && (path == "/v1/chat/completions" || path == "/pg/chat/completions") {
+			// A Chat call tracked from ingress with no attempts stopped locally.
+			// A profile can first see a hit in the reply after an untracked send.
 			r.audit.Attempts = append(r.audit.Attempts, types.ConversationAuditAttempt{Outcome: "not_sent"})
 		}
 		if r.record.Model == "" {

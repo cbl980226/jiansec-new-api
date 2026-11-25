@@ -145,6 +145,25 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 				_, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{}, 0, 10)
 				require.NoError(t, err)
 				assert.Zero(t, total)
+				// The final request mode can be off even when an earlier attempt
+				// produced evidence, or the independent reply mask replaced text.
+				for j, audit := range []*types.ConversationAudit{
+					{Mode: "off", Findings: []types.ConversationAuditFinding{{Category: "phone", Rule: "phone", Path: "reply", Count: 1, Action: "replaced"}}},
+					{Mode: "off", Attempts: []types.ConversationAuditAttempt{{Mode: "replace", Findings: []types.ConversationAuditFinding{{Category: "email", Rule: "email", Count: 1, Action: "replaced"}}}}},
+					{Mode: "off"},
+				} {
+					row := ConversationRecord{UserID: 7, Username: "new-owner", CreatedAt: int64(100 + j)}
+					require.NoError(t, CreateConversationRecord(&row, types.ConversationContent{Audit: audit}))
+				}
+				for _, mode := range []string{"", "off"} {
+					hits, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{Mode: mode}, 0, 10)
+					require.NoError(t, err)
+					require.EqualValues(t, 2, total)
+					require.Len(t, hits, 2)
+					assert.Equal(t, []string{"email"}, hits[0].Rules)
+					assert.Equal(t, []string{"phone"}, hits[1].Rules)
+				}
+
 			})
 			t.Run("manual-cleanup", func(t *testing.T) {
 				db := useSystemTaskMatrixDB(t, dialect)

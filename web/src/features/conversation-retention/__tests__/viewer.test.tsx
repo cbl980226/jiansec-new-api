@@ -83,7 +83,27 @@ function mockRecordReads(record: ConversationDetail, title = '') {
 
 const retention = { retention_days: 90, body_retention_days: 7 }
 
-function mockAuditSettingsReads(policy: AuditPolicy) {
+const basePolicy: AuditPolicy = {
+  version: 2,
+  default_mode: 'off',
+  categories: [
+    'phone',
+    'email',
+    'id_card',
+    'bank_card',
+    'api_key',
+    'password',
+    'ip',
+  ],
+  rules: [],
+  replacement: '[REDACTED]',
+  final_check: 'reject',
+  mask_replies: false,
+  exceptions: [],
+}
+
+function mockAuditSettingsReads(overrides: Partial<AuditPolicy> = {}) {
+  const policy = { ...basePolicy, ...overrides }
   return vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url.endsWith('/audit-settings')) {
       return { data: { success: true, data: { policy, retention } } }
@@ -105,12 +125,10 @@ afterEach(() => {
 function renderViewer(
   role = 10,
   translations?: i18n,
-  props: Parameters<typeof ConversationRetention>[0] = {}
+  props: Parameters<typeof ConversationRetention>[0] = {},
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 ) {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
   const viewer = (
     <QueryClientProvider client={client}>
       <ConversationRetention {...props} />
@@ -157,6 +175,8 @@ it('lists only matching requests and opens the selected privacy hit', async () =
                 session_id: 'demo',
                 mode: 'audit',
                 action: 'observed',
+                protocol: 'embeddings',
+                rules: ['staff-reference'],
                 categories: ['email', 'ip', 'phone'],
               },
             ],
@@ -177,6 +197,9 @@ it('lists only matching requests and opens the selected privacy hit', async () =
   const row = await screen.findByRole('row', { name: /Shared session title/ })
   expect(within(row).getByText('8 calls')).toBeInTheDocument()
   expect(within(row).getByText('alice')).toBeInTheDocument()
+  expect(within(row).getByText('embeddings')).toBeInTheDocument()
+  expect(within(row).getByText('staff-reference')).toBeInTheDocument()
+  expect(within(row).getByText('Recorded only')).toBeInTheDocument()
   await userEvent.click(
     within(row).getByRole('button', { name: 'Show all tags' })
   )
@@ -203,6 +226,7 @@ it('shows the matching input fields and actual upstream attempts for an audited 
     ...basicRecord,
     audit: {
       group: 'engineering',
+      policy_version: 2,
       mode: 'replace',
       findings: [
         {
@@ -225,6 +249,11 @@ it('shows the matching input fields and actual upstream attempts for an audited 
       attempts: [
         {
           destination: 'primary.example',
+          policy_version: 2,
+          matched_exceptions: [
+            { scope: 'account_group', value: 'engineering', mode: 'audit' },
+            { scope: 'channel', value: '17', mode: 'replace' },
+          ],
           outcome: 'unknown',
           content_status: 'matched',
           findings: [
@@ -272,6 +301,17 @@ it('shows the matching input fields and actual upstream attempts for an audited 
   const evidence = within(
     await screen.findByRole('region', { name: 'Audit evidence' })
   )
+  expect(
+    evidence.getByText('No exception applies. The site default is used.')
+  ).toBeVisible()
+  expect(
+    evidence.getByText(
+      'The strictest matching action is Replace before sending.'
+    )
+  ).toBeVisible()
+  expect(
+    evidence.getByText('Channel · 17 · Replace before sending')
+  ).toBeVisible()
   expect(evidence.getByText('engineering')).toBeVisible()
   expect(evidence.getByText('Replace before sending')).toBeVisible()
   expect(evidence.getAllByText('Phone number').length).toBeGreaterThan(0)
@@ -951,7 +991,7 @@ it('removes records before the chosen time only after confirmation and refreshes
         data: {
           success: true,
           data: {
-            policy: { default_mode: 'off', groups: {}, rules: [] },
+            policy: basePolicy,
             retention,
           },
         },
@@ -1034,12 +1074,12 @@ it('removes records before the chosen time only after confirmation and refreshes
 })
 
 it('keeps audit settings actions reachable on narrow and short viewports', async () => {
-  mockAuditSettingsReads({ default_mode: 'off', groups: {}, rules: [] })
+  mockAuditSettingsReads(basePolicy)
   renderViewer()
   await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
   const dialog = await screen.findByRole('dialog', { name: 'Audit settings' })
   const panel = await within(dialog).findByRole('tabpanel', {
-    name: 'Site default',
+    name: 'Privacy filtering',
   })
   expect(panel).toHaveClass('min-h-0', 'overflow-y-auto')
   const footer = dialog.querySelector<HTMLElement>('[data-slot=dialog-footer]')
@@ -1052,21 +1092,26 @@ it('keeps audit settings actions reachable on narrow and short viewports', async
   )
   expect(panel).not.toContainElement(footer)
   expect(dialog).toHaveClass('overflow-y-auto', 'overscroll-contain')
-  expect(within(dialog).getByRole('tablist')).toHaveClass(
-    'grid-cols-2',
-    'sm:grid-cols-4'
-  )
+  expect(within(dialog).getAllByRole('tab')).toHaveLength(2)
+  const action = within(panel).getByRole('combobox', {
+    name: 'Sensitive data handling',
+  })
+  expect(
+    within(action)
+      .getAllByRole('option')
+      .map((option) => option.getAttribute('value'))
+  ).toEqual(['off', 'audit', 'replace', 'block'])
   await userEvent.click(
     within(dialog).getByRole('tab', { name: 'Retention period' })
   )
   const records = within(dialog).getByRole('spinbutton', {
-    name: 'Request records and metadata',
+    name: 'Audit record retention',
   })
   const bodies = within(dialog).getByRole('spinbutton', {
-    name: 'Request and response bodies',
+    name: 'Conversation body retention',
   })
   const periods = records.closest('[data-slot=form-item]')?.parentElement
-  expect(periods).toHaveClass('grid', 'sm:grid-cols-2')
+  expect(periods).toContainElement(records)
   expect(periods).toContainElement(bodies)
   expect(records).toHaveAccessibleDescription('days')
   expect(bodies).toHaveAccessibleDescription('days')
@@ -1075,7 +1120,9 @@ it('keeps audit settings actions reachable on narrow and short viewports', async
 it('saves retention periods and audit policy edits together from the audit viewer', async () => {
   const get = mockAuditSettingsReads({
     default_mode: 'off',
-    groups: { engineering: 'replace' },
+    exceptions: [
+      { scope: 'account_group', value: 'engineering', mode: 'replace' },
+    ],
     rules: [],
   })
   const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => ({
@@ -1090,35 +1137,43 @@ it('saves retention periods and audit policy edits together from the audit viewe
   const dialog = within(
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
-  await dialog.findByRole('tabpanel', { name: 'Site default' })
+  await dialog.findByRole('tabpanel', { name: 'Privacy filtering' })
   expect(dialog.queryByRole('link', { name: 'Retention settings' })).toBeNull()
   await userEvent.click(dialog.getByRole('tab', { name: 'Retention period' }))
   expect(
-    dialog.getByRole('spinbutton', { name: 'Request records and metadata' })
+    dialog.getByRole('spinbutton', { name: 'Audit record retention' })
   ).toHaveValue(90)
   expect(
-    dialog.getByRole('spinbutton', { name: 'Request and response bodies' })
+    dialog.getByRole('spinbutton', { name: 'Conversation body retention' })
   ).toHaveValue(7)
   fireEvent.change(
-    dialog.getByRole('spinbutton', { name: 'Request records and metadata' }),
+    dialog.getByRole('spinbutton', { name: 'Audit record retention' }),
     { target: { value: '45' } }
   )
   fireEvent.change(
-    dialog.getByRole('spinbutton', { name: 'Request and response bodies' }),
+    dialog.getByRole('spinbutton', { name: 'Conversation body retention' }),
     { target: { value: '12' } }
   )
-  await userEvent.click(dialog.getByRole('tab', { name: 'Site default' }))
+  await userEvent.click(dialog.getByRole('tab', { name: 'Privacy filtering' }))
   await userEvent.selectOptions(
-    dialog.getByRole('combobox', { name: 'Mode' }),
+    dialog.getByRole('combobox', { name: 'Sensitive data handling' }),
     'audit'
   )
-  await userEvent.click(dialog.getByRole('tab', { name: 'Group overrides' }))
-  const engineering = within(dialog.getByRole('group', { name: 'engineering' }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: /Scope exceptions/ })
+  )
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Edit engineering' })
+  )
+  const editor = within(
+    await screen.findByRole('dialog', { name: 'Edit exception' })
+  )
   await userEvent.selectOptions(
-    engineering.getByRole('combobox', { name: 'Action' }),
+    editor.getByRole('combobox', { name: 'Action' }),
     'block'
   )
-  await userEvent.click(dialog.getByRole('tab', { name: 'Enterprise rules' }))
+  await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
+  await userEvent.click(dialog.getByRole('button', { name: /Detection rules/ }))
   await userEvent.click(dialog.getByRole('button', { name: 'Add rule' }))
   await userEvent.type(
     dialog.getByRole('textbox', { name: 'Name' }),
@@ -1136,8 +1191,11 @@ it('saves retention periods and audit policy edits together from the audit viewe
       '/api/conversation-retention/audit-settings',
       {
         policy: {
+          ...basePolicy,
           default_mode: 'audit',
-          groups: { engineering: 'block' },
+          exceptions: [
+            { scope: 'account_group', value: 'engineering', mode: 'block' },
+          ],
           rules: [
             {
               name: 'Client report',
@@ -1155,7 +1213,6 @@ it('saves retention periods and audit policy edits together from the audit viewe
 it('returns to enterprise rules and marks invalid fields when saving on another tab', async () => {
   mockAuditSettingsReads({
     default_mode: 'off',
-    groups: {},
     rules: [{ name: 'Client report', pattern: 'RPT', category: 'custom' }],
   })
   const put = vi.spyOn(api, 'put')
@@ -1167,7 +1224,7 @@ it('returns to enterprise rules and marks invalid fields when saving on another 
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
   await userEvent.click(
-    await dialog.findByRole('tab', { name: 'Enterprise rules' })
+    await dialog.findByRole('button', { name: /Detection rules/ })
   )
   await userEvent.click(await dialog.findByRole('button', { name: 'Add rule' }))
   await userEvent.type(
@@ -1178,9 +1235,9 @@ it('returns to enterprise rules and marks invalid fields when saving on another 
     dialog.getAllByRole('textbox', { name: 'Regular expression' })[1],
     '   '
   )
-  await userEvent.click(dialog.getByRole('tab', { name: 'Site default' }))
+  await userEvent.click(dialog.getByRole('tab', { name: 'Retention period' }))
   await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
-  await dialog.findByRole('tabpanel', { name: 'Enterprise rules' })
+  await dialog.findByRole('tabpanel', { name: 'Privacy filtering' })
   const name = dialog.getAllByRole('textbox', { name: 'Name' })[1]
   const pattern = dialog.getAllByRole('textbox', {
     name: 'Regular expression',
@@ -1196,7 +1253,6 @@ it('returns to enterprise rules and marks invalid fields when saving on another 
 it('focuses the rule pattern rejected by the server after saving from another tab', async () => {
   mockAuditSettingsReads({
     default_mode: 'audit',
-    groups: {},
     rules: [{ name: 'Client report', pattern: 'RPT', category: 'custom' }],
   })
   vi.spyOn(api, 'put').mockResolvedValue({
@@ -1212,16 +1268,16 @@ it('focuses the rule pattern rejected by the server after saving from another ta
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
   await userEvent.click(
-    await dialog.findByRole('tab', { name: 'Enterprise rules' })
+    await dialog.findByRole('button', { name: /Detection rules/ })
   )
   fireEvent.change(
     dialog.getByRole('textbox', { name: 'Regular expression' }),
     { target: { value: 'RPT(' } }
   )
-  await userEvent.click(dialog.getByRole('tab', { name: 'Site default' }))
+  await userEvent.click(dialog.getByRole('tab', { name: 'Retention period' }))
   await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
   const rules = within(
-    await dialog.findByRole('tabpanel', { name: 'Enterprise rules' })
+    await dialog.findByRole('tabpanel', { name: 'Privacy filtering' })
   )
   const pattern = rules.getByRole('textbox', { name: 'Regular expression' })
   await waitFor(() => expect(pattern).toHaveFocus())
@@ -1230,7 +1286,7 @@ it('focuses the rule pattern rejected by the server after saving from another ta
 })
 
 it('discards the audit policy draft when the administrator cancels and reopens settings', async () => {
-  mockAuditSettingsReads({ default_mode: 'off', groups: {}, rules: [] })
+  mockAuditSettingsReads(basePolicy)
   const put = vi.spyOn(api, 'put')
   renderViewer()
   const trigger = screen.getByRole('button', { name: 'Audit settings' })
@@ -1239,8 +1295,8 @@ it('discards the audit policy draft when the administrator cancels and reopens s
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
   await userEvent.selectOptions(
-    await dialog.findByRole('combobox', { name: 'Mode' }),
-    'protect'
+    await dialog.findByRole('combobox', { name: 'Sensitive data handling' }),
+    'block'
   )
   await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
   await waitFor(() =>
@@ -1250,16 +1306,15 @@ it('discards the audit policy draft when the administrator cancels and reopens s
   const reopened = within(
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
-  expect(await reopened.findByRole('combobox', { name: 'Mode' })).toHaveValue(
-    'off'
-  )
+  expect(
+    await reopened.findByRole('combobox', { name: 'Sensitive data handling' })
+  ).toHaveValue('off')
   expect(put).not.toHaveBeenCalled()
 })
 
 it('loads a policy changed in another tab before editing it on reopen', async () => {
   const get = mockAuditSettingsReads({
     default_mode: 'off',
-    groups: {},
     rules: [],
   })
   renderViewer()
@@ -1268,9 +1323,9 @@ it('loads a policy changed in another tab before editing it on reopen', async ()
   const original = within(
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
-  expect(await original.findByRole('combobox', { name: 'Mode' })).toHaveValue(
-    'off'
-  )
+  expect(
+    await original.findByRole('combobox', { name: 'Sensitive data handling' })
+  ).toHaveValue('off')
   await userEvent.click(original.getByRole('button', { name: 'Cancel' }))
   await waitFor(() =>
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -1292,15 +1347,12 @@ it('loads a policy changed in another tab before editing it on reopen', async ()
   )
   expect(reopened.getByRole('button', { name: 'Save' })).toBeDisabled()
   await act(async () => {
-    returnPolicy({ default_mode: 'block', groups: {}, rules: [] })
+    returnPolicy({ ...basePolicy, default_mode: 'block' })
   })
   await waitFor(() =>
-    expect(reopened.getByRole('combobox', { name: 'Mode' })).toHaveValue(
-      'protect'
-    )
-  )
-  expect(reopened.getByRole('combobox', { name: 'Action' })).toHaveValue(
-    'block'
+    expect(
+      reopened.getByRole('combobox', { name: 'Sensitive data handling' })
+    ).toHaveValue('block')
   )
 })
 
@@ -1324,7 +1376,7 @@ it('shows retry on failed record loading instead of claiming no records', async 
 })
 
 it('focuses invalid retention periods from another tab and keeps a failed save available for retry', async () => {
-  mockAuditSettingsReads({ default_mode: 'off', groups: {}, rules: [] })
+  mockAuditSettingsReads(basePolicy)
   const put = vi.spyOn(api, 'put').mockResolvedValue({
     data: { success: false, message: 'settings unavailable' },
   })
@@ -1337,13 +1389,13 @@ it('focuses invalid retention periods from another tab and keeps a failed save a
     await dialog.findByRole('tab', { name: 'Retention period' })
   )
   const days = dialog.getByRole('spinbutton', {
-    name: 'Request records and metadata',
+    name: 'Audit record retention',
   })
   const bodyDays = dialog.getByRole('spinbutton', {
-    name: 'Request and response bodies',
+    name: 'Conversation body retention',
   })
   fireEvent.change(days, { target: { value: '0' } })
-  await userEvent.click(dialog.getByRole('tab', { name: 'Site default' }))
+  await userEvent.click(dialog.getByRole('tab', { name: 'Privacy filtering' }))
   await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
   expect(
     await dialog.findByRole('tab', { name: 'Retention period', selected: true })
@@ -1368,7 +1420,7 @@ it('focuses invalid retention periods from another tab and keeps a failed save a
 })
 
 it('opens retention from the previous settings route and dismisses its deep link on cancel', async () => {
-  mockAuditSettingsReads({ default_mode: 'off', groups: {}, rules: [] })
+  mockAuditSettingsReads(basePolicy)
   const close = vi.fn()
   renderViewer(10, undefined, {
     openRetentionSettings: true,
@@ -1381,7 +1433,7 @@ it('opens retention from the previous settings route and dismisses its deep link
     await dialog.findByRole('tab', { name: 'Retention period', selected: true })
   ).toBeVisible()
   fireEvent.change(
-    dialog.getByRole('spinbutton', { name: 'Request and response bodies' }),
+    dialog.getByRole('spinbutton', { name: 'Conversation body retention' }),
     { target: { value: '1' } }
   )
   await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
@@ -2211,5 +2263,278 @@ it('reveals a focused original match below the folded preview and shows its rule
       block: 'nearest',
       inline: 'nearest',
     })
+  )
+})
+
+it('previews overlapping exceptions and reply masking from the current draft', async () => {
+  mockAuditSettingsReads({
+    default_mode: 'block',
+    exceptions: [
+      { scope: 'account_group', value: 'engineering', mode: 'audit' },
+      { scope: 'channel', value: '17', mode: 'replace' },
+    ],
+  })
+  renderViewer()
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const dialog = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await dialog.findByRole('button', { name: /View handling example/ })
+  )
+  await userEvent.click(dialog.getByRole('button', { name: 'engineering' }))
+  expect(dialog.getByLabelText('Sent to the model')).toHaveTextContent(
+    '13800000000'
+  )
+  await userEvent.click(dialog.getByRole('button', { name: '#17' }))
+  expect(dialog.getByLabelText('Sent to the model')).toHaveTextContent(
+    '[REDACTED]'
+  )
+  expect(dialog.getByText(/The strictest matching action/)).toBeVisible()
+  await userEvent.click(
+    dialog.getByRole('switch', { name: 'Mask sensitive data in model replies' })
+  )
+  expect(dialog.getByLabelText('Returned to the user')).toHaveTextContent('***')
+  await userEvent.click(dialog.getByRole('button', { name: /Detection rules/ }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: /Replacement settings/ })
+  )
+  fireEvent.change(
+    dialog.getByRole('textbox', { name: 'Default replacement text' }),
+    { target: { value: 'tel:13900000000' } }
+  )
+  expect(dialog.getByLabelText('Sent to the model')).toHaveTextContent(
+    'Not sent'
+  )
+  expect(
+    dialog.getByText('Outbound content contains sensitive data')
+  ).toBeVisible()
+  await userEvent.click(dialog.getByRole('checkbox', { name: 'Phone number' }))
+  expect(dialog.getByLabelText('Sent to the model')).toHaveTextContent(
+    '13800000000'
+  )
+})
+
+it('preserves legacy policy when saving retention and removes legacy fields only after opting in', async () => {
+  const legacy = {
+    ...basePolicy,
+    version: 1 as const,
+    profiles: [{ id: 'old', config: { replies: true } }],
+    channel_profile_order: { '17': ['old'] },
+  }
+  mockAuditSettingsReads(legacy)
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => ({
+    data: { success: true, data },
+  }))
+  renderViewer()
+  const trigger = screen.getByRole('button', { name: 'Audit settings' })
+  await userEvent.click(trigger)
+  const first = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  expect(
+    await first.findByRole('combobox', { name: 'Sensitive data handling' })
+  ).toBeDisabled()
+  await userEvent.click(first.getByRole('tab', { name: 'Retention period' }))
+  fireEvent.change(
+    first.getByRole('spinbutton', { name: 'Conversation body retention' }),
+    { target: { value: '5' } }
+  )
+  await userEvent.click(first.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/conversation-retention/audit-settings',
+      { policy: legacy, retention: { ...retention, body_retention_days: 5 } }
+    )
+  )
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  await userEvent.click(trigger)
+  const next = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await next.findByRole('button', { name: 'Switch to unified rules' })
+  )
+  await userEvent.selectOptions(
+    next.getByRole('combobox', { name: 'Sensitive data handling' }),
+    'replace'
+  )
+  await userEvent.click(next.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenLastCalledWith(
+      '/api/conversation-retention/audit-settings',
+      { policy: { ...basePolicy, default_mode: 'replace' }, retention }
+    )
+  )
+})
+
+it('selects an exception from the user list group cache and accepts an unlisted channel ID', async () => {
+  const get = mockAuditSettingsReads()
+  const client = new QueryClient()
+  client.setQueryData(['groups'], { success: true, data: ['engineering'] })
+  renderViewer(10, undefined, {}, client)
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const settings = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await settings.findByRole('button', { name: /Scope exceptions/ })
+  )
+  await userEvent.click(settings.getByRole('button', { name: 'Add exception' }))
+  const editor = within(
+    await screen.findByRole('dialog', { name: 'Add exception' })
+  )
+  await userEvent.click(editor.getByRole('combobox', { name: 'Account group' }))
+  await userEvent.click(
+    await editor.findByRole('option', { name: 'engineering' })
+  )
+  await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
+  expect(
+    settings.getByRole('button', { name: 'Edit engineering' })
+  ).toBeVisible()
+  expect(get).not.toHaveBeenCalledWith('/api/group/')
+  await userEvent.click(settings.getByRole('button', { name: 'Add exception' }))
+  const channelEditor = within(
+    await screen.findByRole('dialog', { name: 'Add exception' })
+  )
+  await userEvent.selectOptions(
+    channelEditor.getByRole('combobox', { name: 'Scope' }),
+    'channel'
+  )
+  await userEvent.type(
+    channelEditor.getByRole('combobox', { name: 'Channel' }),
+    '101'
+  )
+  await userEvent.click(channelEditor.getByRole('button', { name: 'Apply' }))
+  expect(settings.getByRole('button', { name: 'Edit 101' })).toHaveTextContent(
+    '#101'
+  )
+})
+
+it('previews both the full model name and its base model policy', async () => {
+  mockAuditSettingsReads({
+    default_mode: 'off',
+    exceptions: [
+      { scope: 'model', value: 'a@private', mode: 'block' },
+      {
+        scope: 'model',
+        value: 'a@private@thinking:on@custom_2:x',
+        mode: 'audit',
+      },
+    ],
+  })
+  renderViewer()
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const dlg = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await dlg.findByRole('button', { name: /View handling example/ })
+  )
+  await userEvent.click(
+    dlg.getByRole('button', { name: 'a@private@thinking:on@custom_2:x' })
+  )
+  expect(dlg.getByLabelText('Sent to the model')).toHaveTextContent('Not sent')
+  expect(dlg.getByText(/The strictest matching action/)).toBeVisible()
+})
+
+it('finds channels outside the first page by name and resolves saved channel IDs', async () => {
+  const policy = {
+    ...basePolicy,
+    exceptions: [{ scope: 'channel', value: '171', mode: 'audit' }],
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url.endsWith('/audit-settings')) {
+      return { data: { success: true, data: { policy, retention } } }
+    }
+    if (url.endsWith('/models') || url === '/api/group/') {
+      return { data: { success: true, data: [] } }
+    }
+    if (url === '/api/channel/171') {
+      return {
+        data: { success: true, data: { id: 171, name: 'Saved endpoint' } },
+      }
+    }
+    const params = config?.params as { keyword?: string } | undefined
+    const items =
+      url === '/api/channel/search' && params?.keyword === 'archive'
+        ? [{ id: 243, name: 'Archive endpoint' }]
+        : []
+    return { data: { success: true, data: { items, total: items.length } } }
+  })
+  renderViewer()
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const dlg = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await dlg.findByRole('button', { name: /Scope exceptions/ })
+  )
+  await userEvent.click(dlg.getByRole('button', { name: 'Add exception' }))
+  const editor = within(
+    await screen.findByRole('dialog', { name: 'Add exception' })
+  )
+  await userEvent.selectOptions(
+    editor.getByRole('combobox', { name: 'Scope' }),
+    'channel'
+  )
+  await userEvent.type(
+    editor.getByRole('combobox', { name: 'Channel' }),
+    'archive'
+  )
+  await userEvent.click(
+    await editor.findByRole('option', { name: 'Archive endpoint (#243)' })
+  )
+  await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
+  expect(dlg.getByRole('button', { name: 'Edit 243' })).toBeVisible()
+  expect(dlg.getByRole('button', { name: 'Edit 171' })).toHaveTextContent(
+    'Saved endpoint'
+  )
+})
+
+it('shows actual reply evidence when request filtering is off', async () => {
+  mockRecordReads({
+    ...basicRecord,
+    audit: {
+      mode: 'off',
+      group: 'default',
+      findings: [
+        {
+          rule: 'email',
+          category: 'email',
+          path: 'reply',
+          action: 'replaced',
+          count: 1,
+        },
+      ],
+      attempts: [],
+    },
+  })
+  renderViewer()
+  await userEvent.click(await screen.findByRole('button', { name: 'Details' }))
+  const summary = within(
+    await screen.findByRole('region', { name: 'Sensitive data audit' })
+  )
+  expect(summary.getByText('Matches in model replies (1)')).toBeVisible()
+})
+
+it('labels the phone-only result when other enabled rules can block the replacement', async () => {
+  mockAuditSettingsReads({
+    categories: ['email', 'phone'],
+    default_mode: 'replace',
+    final_check: 'reject',
+    replacement: 'help@example.org',
+  })
+  renderViewer()
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const dlg = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await dlg.findByRole('button', { name: /View handling example/ })
+  )
+  expect(dlg.queryByLabelText('Sent to the model')).toBeNull()
+  expect(dlg.getByLabelText('Phone rule result')).toHaveTextContent(
+    'help@example.org'
   )
 })

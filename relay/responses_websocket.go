@@ -240,6 +240,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 	request.Header.Set("Content-Type", "application/json")
 	apiErr = s.runner(request, requestID, func(c *gin.Context) *types.NewAPIError {
 		state.retention = conversation.New(c, "openai_responses")
+		defer func() { state.retention.SetAudit(requestplugin.ConversationAudit(c)) }()
 		if parseErr == nil {
 			state.retention.InputBytes(create.Body)
 		} else {
@@ -316,8 +317,23 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
+	applyPrivacy := func(channel int) *types.NewAPIError {
+		changed, steps, record, err := requestplugin.SelectedPrivacyIngress(c, channel)
+		ingressSteps = append(ingressSteps, steps...)
+		ingressRecord = append(ingressRecord, record...)
+		if err == nil && changed {
+			err = reloadResponsesWSCreate(c, &create)
+		}
+		if info != nil && err == nil {
+			info.Request = &create.Request
+		}
+		return err
+	}
 	if s.lockedChannelID != 0 {
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
+			return apiErr
+		}
+		if apiErr = applyPrivacy(s.lockedChannelID); apiErr != nil {
 			return apiErr
 		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
@@ -347,6 +363,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return apiErr
 			}
 			service.AppendUsedChannel(c, channel.Id)
+			if apiErr = applyPrivacy(channel.Id); apiErr != nil {
+				return apiErr
+			}
 			if info == nil {
 				info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 				info.IsStream = true

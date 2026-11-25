@@ -105,6 +105,9 @@ func (plugin TaskPlugin) HasIcon() bool {
 }
 
 func SaveTaskPlugin(plugin *TaskPlugin) error {
+	if plugin.Key == RetiredRequestRedactionPlugin {
+		return common.NewMessage("Configure request redaction in Conversation Audit settings.")
+	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var existing TaskPlugin
 		err := tx.Where(&TaskPlugin{Key: plugin.Key, Version: plugin.Version}).First(&existing).Error
@@ -143,6 +146,9 @@ func SaveTaskPlugin(plugin *TaskPlugin) error {
 }
 
 func ListTaskPluginVersions(key string) ([]TaskPlugin, error) {
+	if key == RetiredRequestRedactionPlugin {
+		return []TaskPlugin{}, nil
+	}
 	var plugins []TaskPlugin
 	err := DB.Where(&TaskPlugin{Key: key}).Order("created_at DESC, id DESC").Find(&plugins).Error
 	return plugins, err
@@ -150,7 +156,7 @@ func ListTaskPluginVersions(key string) ([]TaskPlugin, error) {
 
 func ListTaskPlugins() ([]TaskPlugin, error) {
 	var plugins []TaskPlugin
-	err := DB.
+	err := DB.Not(&TaskPlugin{Key: RetiredRequestRedactionPlugin}).
 		Order(clause.OrderByColumn{Column: clause.Column{Name: "key"}}).
 		Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).
 		Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).
@@ -159,6 +165,9 @@ func ListTaskPlugins() ([]TaskPlugin, error) {
 }
 
 func GetTaskPluginVersion(key, version string) (*TaskPlugin, error) {
+	if key == RetiredRequestRedactionPlugin {
+		return nil, gorm.ErrRecordNotFound
+	}
 	var plugin TaskPlugin
 	query := DB.Where(&TaskPlugin{Key: key})
 	if version == "" {
@@ -194,7 +203,7 @@ type TaskPluginSyncSnapshot struct {
 // 30 seconds, and plugin sources may be several MiB each.
 func GetTaskPluginSyncSnapshot() (TaskPluginSyncSnapshot, error) {
 	var activePlugins []TaskPlugin
-	if err := DB.Omit("source", "icon").Where(&TaskPlugin{Active: true}).
+	if err := DB.Omit("source", "icon").Where(&TaskPlugin{Active: true}).Not(&TaskPlugin{Key: RetiredRequestRedactionPlugin}).
 		Order(clause.OrderByColumn{Column: clause.Column{Name: "key"}}).
 		Order(clause.OrderByColumn{Column: clause.Column{Name: "version"}}).
 		Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
@@ -251,6 +260,9 @@ func GetTaskPluginSource(id int64) (LongText, error) {
 }
 
 func ActivateTaskPlugin(key, version string) error {
+	if key == RetiredRequestRedactionPlugin {
+		return gorm.ErrRecordNotFound
+	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var target TaskPlugin
 		if err := tx.Where(&TaskPlugin{Key: key, Version: version}).First(&target).Error; err != nil {
@@ -268,6 +280,9 @@ func ActivateTaskPlugin(key, version string) error {
 }
 
 func SetTaskPluginEnabled(key string, enabled bool) error {
+	if key == RetiredRequestRedactionPlugin {
+		return gorm.ErrRecordNotFound
+	}
 	result := DB.Model(&TaskPlugin{}).Where(&TaskPlugin{Key: key, Active: true}).Update("enabled", enabled)
 	if result.Error != nil {
 		return result.Error
@@ -285,6 +300,9 @@ type TaskPluginDeleteResult struct {
 }
 
 func DeleteTaskPluginVersion(key, version string) (TaskPluginDeleteResult, error) {
+	if key == RetiredRequestRedactionPlugin {
+		return TaskPluginDeleteResult{}, gorm.ErrRecordNotFound
+	}
 	result := TaskPluginDeleteResult{}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var plugin TaskPlugin

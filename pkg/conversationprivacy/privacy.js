@@ -1,155 +1,106 @@
+// Conversation privacy rules. Author: QuantumNous
 const CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "password", "ipv4"];
 const DEFAULT_CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "password"];
 
-export const meta = {
-  apiVersion: 1,
-  key: "request-redact",
-  name: { en: "Request redaction", zh: "请求脱敏" },
-  description: {
-    en: "Masks personal information, API keys and passwords before sending requests",
-    zh: "发送前遮盖请求文本中的个人信息、API 密钥和密码",
-  },
-  version: "1.1.0",
-  author: { name: "QuantumNous" },
-  configSchema: {
-    type: "object",
-    properties: {
-      categories: {
-        type: "array",
-        title: { en: "Built-in types", zh: "内置类型" },
-        description: { en: "Types of information to replace", zh: "要替换的信息类型" },
-        default: DEFAULT_CATEGORIES,
-        uniqueItems: true,
-        items: {
-          type: "string",
-          title: { en: "Type", zh: "类型" },
-          description: { en: "Type of information", zh: "信息类型" },
-          enum: CATEGORIES,
-          enumTitles: [
-            { en: "Email addresses", zh: "邮箱地址" },
-            { en: "Phone numbers", zh: "电话号码" },
-            { en: "ID card numbers", zh: "身份证号" },
-            { en: "Bank card numbers", zh: "银行卡号" },
-            { en: "API keys and tokens", zh: "API 密钥和令牌" },
-            { en: "Passwords", zh: "密码" },
-            { en: "IPv4 addresses", zh: "IPv4 地址" },
-          ],
-        },
-      },
-      rules: {
-        type: "array",
-        title: { en: "Custom rules", zh: "自定义规则" },
-        description: { en: "Regular expressions applied after the built-in types", zh: "在内置类型之后应用的正则表达式" },
-        default: [],
-        maxItems: 50,
-        items: {
-          type: "object",
-          title: { en: "Rule", zh: "规则" },
-          description: { en: "Text to replace", zh: "要替换的文本" },
-          required: ["pattern"],
-          properties: {
-            pattern: {
-              type: "string",
-              format: "regex",
-              title: { en: "Regular expression", zh: "正则表达式" },
-              description: { en: "Text that matches is replaced", zh: "匹配到的文本会被替换" },
-              minLength: 1,
-              maxLength: 1024,
-              examples: ["EMP-\\d{6}"],
-            },
-            replacement: {
-              type: "string",
-              title: { en: "Replacement text", zh: "替换文本" },
-              description: { en: "Leave empty to use the default replacement text", zh: "留空时使用默认替换文本" },
-              maxLength: 64,
-              examples: ["[EMPLOYEE_ID]"],
-            },
-            id: {
-              type: "string",
-              title: { en: "Rule ID", zh: "规则 ID" },
-              description: {
-                en: "Recorded in logs when the rule matches; leave empty to number rules in order",
-                zh: "命中时记录在日志中，留空时按顺序编号",
-              },
-              maxLength: 64,
-              examples: ["employee-id"],
-            },
-          },
-        },
-      },
-      replacement: {
+export const settings = { schema: {
+  type: "object",
+  properties: {
+    categories: {
+      type: "array",
+      title: { en: "Built-in types", zh: "内置类型" },
+      description: { en: "Types of information to replace", zh: "要替换的信息类型" },
+      default: DEFAULT_CATEGORIES,
+      uniqueItems: true,
+      items: {
         type: "string",
-        title: { en: "Default replacement text", zh: "默认替换文本" },
-        description: { en: "Text that replaces each match", zh: "替换每处匹配的文本" },
-        default: "[REDACTED]",
-        minLength: 1,
-        maxLength: 64,
-      },
-      finalCheck: {
-        type: "string",
-        title: { en: "Check before sending", zh: "发送前检查" },
-        description: {
-          en: "Action when the request to be sent still contains such information",
-          zh: "即将发送的请求仍含此类信息时的处理方式",
-        },
-        enum: ["reject", "off"],
+        title: { en: "Type", zh: "类型" },
+        description: { en: "Type of information", zh: "信息类型" },
+        enum: CATEGORIES,
         enumTitles: [
-          { en: "Reject the request", zh: "拒绝请求" },
-          { en: "Off", zh: "关闭" },
+          { en: "Email addresses", zh: "邮箱地址" },
+          { en: "Phone numbers", zh: "电话号码" },
+          { en: "ID card numbers", zh: "身份证号" },
+          { en: "Bank card numbers", zh: "银行卡号" },
+          { en: "API keys and tokens", zh: "API 密钥和令牌" },
+          { en: "Passwords", zh: "密码" },
+          { en: "IPv4 addresses", zh: "IPv4 地址" },
         ],
-        default: "reject",
       },
-      replies: {
-        type: "boolean",
-        title: { en: "Mask replies", zh: "遮盖回复" },
-        description: {
-          en: "Also mask these types and rules in model replies",
-          zh: "同时遮盖模型回复中的这些类型和规则",
+    },
+    rules: {
+      type: "array",
+      title: { en: "Custom rules", zh: "自定义规则" },
+      description: { en: "Regular expressions applied after the built-in types", zh: "在内置类型之后应用的正则表达式" },
+      default: [],
+      maxItems: 50,
+      items: {
+        type: "object",
+        title: { en: "Rule", zh: "规则" },
+        description: { en: "Text to replace", zh: "要替换的文本" },
+        required: ["pattern"],
+        properties: {
+          pattern: {
+            type: "string",
+            format: "regex",
+            title: { en: "Regular expression", zh: "正则表达式" },
+            description: { en: "Text that matches is replaced", zh: "匹配到的文本会被替换" },
+            minLength: 1,
+            maxLength: 1024,
+            examples: ["EMP-\\d{6}"],
+          },
+          replacement: {
+            type: "string",
+            title: { en: "Replacement text", zh: "替换文本" },
+            description: { en: "Leave empty to use the default replacement text", zh: "留空时使用默认替换文本" },
+            maxLength: 64,
+            examples: ["[EMPLOYEE_ID]"],
+          },
+          id: {
+            type: "string",
+            title: { en: "Rule ID", zh: "规则 ID" },
+            description: {
+              en: "Recorded in logs when the rule matches; leave empty to number rules in order",
+              zh: "命中时记录在日志中，留空时按顺序编号",
+            },
+            maxLength: 64,
+            examples: ["employee-id"],
+          },
         },
-        default: false,
       },
+    },
+    replacement: {
+      type: "string",
+      title: { en: "Default replacement text", zh: "默认替换文本" },
+      description: { en: "Text that replaces each match", zh: "替换每处匹配的文本" },
+      default: "[REDACTED]",
+      minLength: 1,
+      maxLength: 64,
+    },
+    finalCheck: {
+      type: "string",
+      title: { en: "Check before sending", zh: "发送前检查" },
+      description: {
+        en: "Action when the request to be sent still contains such information",
+        zh: "即将发送的请求仍含此类信息时的处理方式",
+      },
+      enum: ["reject", "off"],
+      enumTitles: [
+        { en: "Reject the request", zh: "拒绝请求" },
+        { en: "Off", zh: "关闭" },
+      ],
+      default: "reject",
+    },
+    replies: {
+      type: "boolean",
+      title: { en: "Mask replies", zh: "遮盖回复" },
+      description: {
+        en: "Also mask these types and rules in model replies",
+        zh: "同时遮盖模型回复中的这些类型和规则",
+      },
+      default: false,
     },
   },
-  samples: [
-    {
-      name: { en: "Email and phone number", zh: "邮箱和电话号码" },
-      lang: "en",
-      format: "openai",
-      body: {
-        model: "gpt-4o-mini",
-        messages: [
-          {
-            role: "user",
-            content: "Write a short note to jane.doe@example.com saying she can reach me at +14155550123 after 5 pm.",
-          },
-        ],
-      },
-      reply: "Hi Jane (jane.doe@example.com), feel free to call me at +14155550123 any time after 5 pm.",
-    },
-    {
-      name: { en: "Email and phone number", zh: "邮箱和电话号码" },
-      lang: "zh",
-      format: "openai",
-      body: {
-        model: "gpt-4o-mini",
-        messages: [{ role: "user", content: "帮我给 zhang.wei@example.cn 写一条消息，告诉他下午五点后可以打 13812345678 找我。" }],
-      },
-      reply: "张伟你好（zhang.wei@example.cn），下午五点后可以拨打 13812345678 联系我。",
-    },
-    {
-      name: { en: "Account and password", zh: "账号密码" },
-      lang: "en",
-      format: "openai",
-      body: { model: "gpt-4o-mini", messages: [{ role: "user", content: "Test account/password: demo_user / example-only-42" }] },
-    },
-    {
-      name: { en: "Account and password", zh: "账号密码" },
-      lang: "zh",
-      format: "openai",
-      body: { model: "gpt-4o-mini", messages: [{ role: "user", content: "测试账号密码 demo_user / example-only-42" }] },
-    },
-  ],
-};
+} };
 
 const ID_CARD_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
 const ID_CARD_CHECK_CODES = "10X98765432";
@@ -286,7 +237,12 @@ function collectTexts(body) {
   if (Array.isArray(body.messages)) {
     for (let i = 0; i < body.messages.length; i++) {
       const message = body.messages[i];
-      if (isObject(message)) collectContent(fields, "/messages/" + i + "/content", message.content);
+      if (!isObject(message)) continue;
+      const start = fields.length;
+      collectContent(fields, "/messages/" + i + "/content", message.content);
+      if (["user", "tool", "function", "assistant", "system", "developer"].includes(message.role)) {
+        for (let j = start; j < fields.length; j++) fields[j].role = message.role;
+      }
     }
   }
   collectContent(fields, "/system", body.system);
@@ -381,6 +337,7 @@ function activeRules(config) {
       regex: regex,
       keepPrefix: false,
       replacement: rule.replacement || defaultReplacement,
+      explicitReplacement: Boolean(rule.replacement),
       count: 0,
     });
   }
@@ -396,6 +353,7 @@ function* ruleMatches(text, rule) {
 
 function applyRule(text, rule) {
   let count = 0;
+  let unchanged = 0;
   let cursor = 0;
   const parts = [];
   for (const match of ruleMatches(text, rule)) {
@@ -403,10 +361,11 @@ function applyRule(text, rule) {
     parts.push(text.slice(cursor, start), rule.replacement);
     cursor = match.index + match[0].length;
     count++;
+    if (text.slice(start, cursor) === rule.replacement) unchanged++;
   }
-  if (!count) return { text: text, count: 0 };
+  if (!count) return { text: text, count: 0, unchanged: 0 };
   parts.push(text.slice(cursor));
-  return { text: parts.join(""), count: count };
+  return { text: parts.join(""), count, unchanged };
 }
 
 // Runs when an instance is saved, so a rule that cannot compile is refused
@@ -461,20 +420,40 @@ function* labeledPasswords(text, replacement) {
 
 // Merge overlapping sensitive ranges in the original text. A recognised
 // Bearer prefix stays readable even if another rule matches the whole header.
-function maskConversationRanges(text, boundaries) {
-  boundaries.sort((a, b) => a.offset - b.offset);
+function maskConversationRanges(text, boundaries, configured) {
+  boundaries.sort((a, b) => a.offset - b.offset || a.sensitive - b.sensitive);
   const parts = [];
   let cursor = 0;
   let sensitive = 0;
   let prefixes = 0;
   let masked = false;
+  let marker = AUDIT_MASK;
+  let explicit = false;
+  let maskIndex = -1;
   for (const boundary of boundaries) {
     if (boundary.offset > cursor) {
       const hide = sensitive > 0 && prefixes === 0;
-      if (hide && !masked) parts.push(AUDIT_MASK);
+      if (hide && !masked) {
+        maskIndex = parts.length;
+        parts.push(marker);
+      }
       if (!hide) parts.push(text.slice(cursor, boundary.offset));
       cursor = boundary.offset;
       masked = hide;
+    }
+    if (boundary.sensitive === 1) {
+      if (sensitive === 0) {
+        marker = boundary.marker;
+        explicit = boundary.explicit;
+        maskIndex = -1;
+        if (configured) masked = false;
+      } else if (boundary.explicit && !explicit) {
+        // An enterprise rule with its own replacement also governs the
+        // overlapping built-in match, e.g. an internal email address.
+        explicit = true;
+        marker = boundary.marker;
+        if (maskIndex >= 0) parts[maskIndex] = marker;
+      }
     }
     sensitive += boundary.sensitive;
     prefixes += boundary.prefixes;
@@ -483,36 +462,38 @@ function maskConversationRanges(text, boundaries) {
   return parts.join("");
 }
 
-// Used directly by the gateway with the embedded detector. Check every rule
-// against the original field, then apply the union of all matching ranges.
-export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6, retainedInputLengths) {
-  const rules = activeRules({ categories: AUDIT_CATEGORIES, rules: enterpriseRules });
-  rules.unshift({
+// The request, attachment, outbound and reply checks share the selected
+// categories. IP address selection covers both address families.
+function inspectionRules(enterpriseRules, options, isServerIPv6) {
+  const selected = options ? (options.categories || []) : AUDIT_CATEGORIES;
+  const ip = selected.includes("ip");
+  const replacement = (options && options.replacement) || AUDIT_MASK;
+  const categories = ip ? [...selected, "ipv4"] : selected;
+  const rules = activeRules({ categories, rules: enterpriseRules, replacement });
+  if (ip || !options) rules.unshift({
     id: "ipv6",
     category: "ipv6",
     regex: /(?<![a-z0-9_])(?:[\da-f]{1,4}:|::)[\da-f:.]*[\da-f:](?![a-z0-9_])/gi,
     valid: isServerIPv6,
+    replacement,
   });
-  const categories = new Map(enterpriseRules.map((rule) => [rule.id, rule.category]));
+  const labels = new Map(enterpriseRules.map((rule) => [rule.id, rule.category]));
+  for (const rule of rules) if (rule.category === "custom") rule.category = labels.get(rule.id) || "custom";
+  return rules;
+}
+
+// Used directly by the gateway with the embedded detector. Check every rule
+// against the original field, then apply the union of all matching ranges.
+export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6, retainedInputLengths, options) {
+  const rules = inspectionRules(enterpriseRules, options, isServerIPv6);
+  const skipMask = checkMaskedText && (!options || options.replacement === AUDIT_MASK);
   const findings = [];
   const changes = [];
   const inputRanges = {};
   const matchedCategories = new Set();
   let remainingRanges = MAX_INPUT_RANGES;
   let omitted = 0;
-  const fields = [];
-  if (isObject(body) && Array.isArray(body.messages)) {
-    for (let i = 0; i < body.messages.length; i++) {
-      const message = body.messages[i];
-      if (!isObject(message)) continue;
-      const start = fields.length;
-      collectContent(fields, "/messages/" + i + "/content", message.content);
-      if (["user", "tool", "function", "assistant", "system", "developer"].includes(message.role)) {
-        for (let j = start; j < fields.length; j++) fields[j].role = message.role;
-      }
-    }
-  }
-  for (const field of fields) {
+  for (const field of collectTexts(body)) {
     const text = field.text;
     const boundaries = [];
     const ranges = [];
@@ -521,8 +502,9 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
     let rangesTruncated = false;
     const embeddedIPv4Ends = new Set();
     for (const rule of rules) {
-      const category = rule.category === "custom" ? categories.get(rule.id) : rule.category;
+      const category = rule.category;
       let count = 0;
+      let replaced = 0;
       for (const match of ruleMatches(text, rule)) {
         const start = match.index;
         const end = start + match[0].length;
@@ -531,15 +513,13 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
         if (rule.category === "ipv4" && embeddedIPv4Ends.has(end)) continue;
         // Outbound inspection can see our own marker. A rule still matches
         // adjacent genuine text, including the same word outside a marker.
-        if (
-          checkMaskedText &&
-          end - start <= AUDIT_MASK.length &&
-          text.slice(Math.max(0, end - AUDIT_MASK.length), start + AUDIT_MASK.length).includes(AUDIT_MASK)
-        ) {
-          continue;
+        if (skipMask && end - start <= AUDIT_MASK.length) {
+          const at = text.lastIndexOf(AUDIT_MASK, start);
+          if (at >= 0 && end <= at + AUDIT_MASK.length) continue;
         }
         count++;
         const prefix = rule.keepPrefix && match[1] ? match[1].length : 0;
+        if (options && replace && text.slice(start + prefix, end) !== rule.replacement) replaced++;
         if (end <= retainedLength) {
           if (remainingRanges > 0) {
             ranges.push({ start: start + prefix, end, category, rule: rule.id });
@@ -549,7 +529,7 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
           }
         }
         if (!replace) continue;
-        boundaries.push({ offset: start, sensitive: 1, prefixes: prefix ? 1 : 0 });
+        boundaries.push({ offset: start, sensitive: 1, prefixes: prefix ? 1 : 0, marker: rule.replacement, explicit: rule.explicitReplacement });
         if (prefix) boundaries.push({ offset: start + prefix, sensitive: 0, prefixes: -1 });
         boundaries.push({ offset: end, sensitive: -1, prefixes: 0 });
       }
@@ -557,24 +537,32 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
       matchedCategories.add(category);
       // Bound the retained evidence to the same 64 findings as the request
       // plugin API. Continue checking and replacing every subsequent match.
-      if (findings.length < MAX_AUDIT_FINDINGS) findings.push({ category: category, rule: rule.id, path: field.path, role: field.role || "", count: count });
-      else omitted++;
+      for (const [action, n] of [["observed", count - replaced], ["replaced", replaced]]) {
+        if (!n) continue;
+        if (findings.length < MAX_AUDIT_FINDINGS) findings.push({ category, rule: rule.id, path: field.path, role: field.role || "", count: n, action });
+        else omitted++;
+      }
     }
     if (ranges.length || rangesTruncated) inputRanges[field.path] = { ranges, ranges_truncated: rangesTruncated };
-    if (boundaries.length) changes.push({ path: field.path, text: maskConversationRanges(text, boundaries) });
+    if (boundaries.length) {
+      const masked = maskConversationRanges(text, boundaries, options);
+      if (masked !== text) changes.push({ path: field.path, text: masked });
+    }
   }
   return { findings, changes, omitted, inputRanges, matchedCategories: [...matchedCategories] };
 }
 
 // redact applies every rule to text and returns the new text and the id of
 // the first rule that matched, "" when none did.
-function redact(rules, text) {
+function redact(rules, text, tally) {
   let first = "";
   for (const rule of rules) {
     const applied = applyRule(text, rule);
     if (applied.count > 0 && first === "") first = rule.id;
     text = applied.text;
     rule.count += applied.count;
+    rule.unchanged = (rule.unchanged || 0) + (tally === "unchanged" ? applied.count : applied.unchanged);
+    if (tally === "overflow") rule.overflow = (rule.overflow || 0) + applied.count - applied.unchanged;
   }
   return { text: text, ruleId: first };
 }
@@ -590,9 +578,10 @@ function redactAttachments(rules, finalCheck, effects) {
     if (!attachment.ref || attachment.kind !== "document") continue;
     const read = utils.mediaText(attachment.ref);
     if (!read || typeof read.text !== "string") continue;
-    const redacted = redact(rules, read.text);
+    const rewritable = attachment.rewritable === true && !read.truncated;
+    const redacted = redact(rules, read.text, rewritable ? null : "unchanged");
     if (redacted.ruleId === "") continue;
-    if (finalCheck !== "off" && (attachment.rewritable !== true || read.truncated)) return redacted.ruleId;
+    if (finalCheck !== "off" && !rewritable) return redacted.ruleId;
     effects.push({ type: "media.text", media: Number(attachment.ref.slice(7, -1)), text: redacted.text });
   }
   return "";
@@ -647,7 +636,7 @@ export function ingress(ctx, req) {
   if (rules.length === 0) return { action: "continue" };
   const changes = [];
   for (const field of collectTexts(req.body)) {
-    const text = redact(rules, field.text).text;
+    const text = redact(rules, field.text, changes.length >= MAX_PATCH_OPS ? "overflow" : null).text;
     if (text !== field.text) changes.push({ path: field.path, text: text });
   }
   let ops = changes.map((change) => ({ op: "replace", path: change.path, value: change.text }));
@@ -676,13 +665,18 @@ export function ingress(ctx, req) {
       }
     }
     if (folded !== null && folded.length <= MAX_PATCH_OPS) ops = folded;
-    else if (config.finalCheck !== "off") return { action: "reject", code: "sensitive_content", ruleId: rules.find((rule) => rule.count > 0).id };
-    else ops = ops.slice(0, MAX_PATCH_OPS);
+    else if (config.finalCheck !== "off") {
+      const first = rules.find((rule) => rule.count > 0);
+      return { action: "reject", code: "sensitive_content", ruleId: first.id, findings: [{rule:first.id, category:first.category, count:first.count}] };
+    } else {
+      ops = ops.slice(0, MAX_PATCH_OPS);
+      for (const rule of rules) rule.unchanged = (rule.unchanged || 0) + (rule.overflow || 0);
+    }
   }
   const effects = ops.length > 0 ? [{ type: "json.patch", ops: ops }] : [];
   const ruleId = redactAttachments(rules, config.finalCheck, effects);
-  if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId: ruleId };
-  const findings = rules.filter((rule) => rule.count > 0).map((rule) => ({ rule: rule.id, category: rule.category, count: rule.count }));
+  const findings = rules.filter((rule) => rule.count > 0).map((rule) => ({ rule: rule.id, category: rule.category, count: rule.count, unchanged: rule.unchanged || 0 }));
+  if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId, findings };
   return { action: "continue", effects: effects, findings: findings };
 }
 
@@ -696,31 +690,36 @@ export function egress(ctx, req) {
   for (const field of collectTexts(req.body)) {
     for (const rule of rules) {
       if (applyRule(field.text, rule).count > 0) {
-        return { action: "reject", code: "sensitive_content", ruleId: rule.id };
+        return { action: "reject", code: "sensitive_content", ruleId: rule.id, findings: [{ rule: rule.id, category: rule.category, count: 1 }] };
       }
     }
   }
   return { action: "continue" };
 }
 
-// A stream holds back this much text, so a match split across two chunks is
-// still found whole.
-const REPLY_HOLD = 128;
-
+// The gateway supplies complete, independently inspectable segments of each output.
 // With replies on, the same types and rules are masked in the reply.
 export function reply(ctx, res) {
   const config = ctx.config || {};
   if (config.replies !== true) return { action: "pass" };
   const rules = activeRules(config);
+  return replyMasks(rules, res);
+}
+
+export function inspectReply(options, enterpriseRules, isServerIPv6, res) {
+  return replyMasks(inspectionRules(enterpriseRules, options, isServerIPv6), res);
+}
+
+function replyMasks(rules, res) {
   if (rules.length === 0) return { action: "pass" };
   const mask = [];
   for (const output of res.outputs) {
     for (const rule of rules) {
       for (const match of ruleMatches(output.text, rule)) {
         const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
-        mask.push({ index: output.index, start: start, end: match.index + match[0].length, category: rule.category });
+        mask.push({ index: output.index, start: start, end: match.index + match[0].length, category: rule.category, rule: rule.id });
       }
     }
   }
-  return { action: "continue", mask: mask, hold: res.stream ? REPLY_HOLD : 0 };
+  return { action: "continue", mask: mask };
 }

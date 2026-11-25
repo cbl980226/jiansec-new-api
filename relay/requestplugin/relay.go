@@ -22,7 +22,9 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	audittypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -46,16 +48,7 @@ func planOf(c *gin.Context) *Plan {
 // the request, it starts capturing the response for Report; Reply starts it
 // for those a channel attempt brings.
 func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	if format == types.RelayFormatOpenAI && (c.Request.URL.Path == "/v1/chat/completions" || c.Request.URL.Path == "/pg/chat/completions") {
-		if apiErr := inspectConversation(c); apiErr != nil {
-			return nil, nil, apiErr
-		}
-	}
-	plan := NewPlan()
-	if plan == nil {
-		return nil, nil, nil
-	}
-	_, steps, record, apiErr := plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	_, steps, record, apiErr := startIngress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel), false, false)
 	return steps, record, apiErr
 }
 
@@ -68,16 +61,235 @@ func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPlu
 // again. It returns the audit steps and the public record for
 // RelayInfo.SetRequestPluginIngress.
 func SubmitIngress(c *gin.Context, format types.RelayFormat, model string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+	return startIngress(c, format, model, true, false)
+}
+
+// startIngress snapshots the settings and inspects the original input before
+// running configured transforms. Task and socket callers reparse on change.
+func startIngress(c *gin.Context, format types.RelayFormat, model string, task, socket bool) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	auditFormat := format
+	if task {
+		if protocol, _, ok := jsplugin.LookupHostProtocolOperation(c.Request.Method, c.Request.URL.Path); ok {
+			auditFormat = types.RelayFormat(protocol)
+		} else if c.FullPath() == "/v1/videos/:video_id/remix" || c.Request.URL.Path == "/v1/video/generations" {
+			auditFormat = "openai_video"
+		} else if value, ok := c.Get(jsplugin.ContextKeyPinnedEndpoint); ok {
+			if pinned, ok := value.(jsplugin.PinnedEndpoint); ok && pinned.Protocol != "" {
+				auditFormat = types.RelayFormat(pinned.Protocol)
+			}
+		}
+	}
+	policy := operation_setting.GetConversationAuditPolicy()
+	plan := planForPolicy(policy)
+	channel := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+	inspection := newConversationInspection(policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), model, channel, auditFormat)
 	if plan == nil {
+		changed, err := inspectConversation(c, auditFormat, inspection, nil)
+		return changed, nil, nil, err
+	}
+	if task {
+		plan.submission = &submission{format: string(format)}
+	}
+	plan.socket = socket
+	plan.privacyProtocol = string(auditFormat)
+	c.Set(planContextKey, plan)
+	if plan.policy != nil && slices.ContainsFunc(policy.Exceptions, func(e operation_setting.ConversationAuditException) bool {
+		return e.Scope == "channel" || e.Scope == "route_group"
+	}) {
+		storage, err := common.GetBodyStorage(c)
+		if err != nil {
+			return false, nil, nil, storeBodyError(err)
+		}
+		raw, err := storage.Bytes()
+		if err != nil {
+			return false, nil, nil, storeBodyError(err)
+		}
+		plan.retryPrivacy = &privacyIngress{original: raw, format: format, model: model}
+		if channel == 0 && (socket || task) {
+			return false, nil, nil, nil
+		}
+	}
+	return plan.applyIngress(c, format, model, channel, inspection)
+}
+
+// A channel change can select a more lenient action. Preserve the client bytes
+// for such requests so every attempt starts with the original input.
+type privacyIngress struct {
+	original []byte
+	reviewed []byte // masked field view used to approve the writes
+	// Writes from the request's one-time ingress. A channel retry reuses them
+	// without recontacting the plugins' external services.
+	writes  []requestpatch.Operation
+	format  types.RelayFormat
+	model   string
+	applied bool
+}
+
+func (p *Plan) applyIngress(c *gin.Context, format types.RelayFormat, model string, channel int, inspection *conversationInspection) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	p.inspection = inspection
+	p.privacyAudit = nil
+	if inspection != nil {
+		p.privacyAudit = inspection.ConversationAudit
+	}
+	common.SetContextKey(c, constant.ContextKeyConversationAudit, inspection)
+	changed, apiErr := inspectConversation(c, types.RelayFormat(p.privacyProtocol), inspection, &p.media)
+	if apiErr != nil {
+		return false, nil, nil, apiErr
+	}
+	if retry := p.retryPrivacy; retry != nil {
+		if retry.applied {
+			if len(retry.writes) == 0 {
+				return changed, nil, nil, nil
+			}
+			return true, nil, nil, p.restoreIngressWrites(c, format, channel, inspection)
+		}
+		retry.applied = true
+	}
+	transformed, steps, record, apiErr := p.ingress(c, format, model)
+	return changed || transformed, steps, record, apiErr
+}
+
+// Restore the already-accepted plugin edits on the original request. Apply
+// the current attempt's treatment after these edits so that literal values
+// derived from a previous, less restrictive attempt are also masked.
+func (p *Plan) restoreIngressWrites(c *gin.Context, format types.RelayFormat, channel int, inspection *conversationInspection) *types.NewAPIError {
+	read := parseStageBody(p.retryPrivacy.original, formBoundary(c.Request.Header.Get("Content-Type")))
+	var reviewed []byte
+	var markers []string
+	if p.retryPrivacy.reviewed != nil && inspection != nil && inspection.Mode != "replace" {
+		reviewed = p.retryPrivacy.reviewed
+		markers = append(markers, p.policy.Replacement)
+		for _, rule := range p.policy.Rules {
+			if rule.Replacement != "" && !slices.Contains(markers, rule.Replacement) {
+				markers = append(markers, rule.Replacement)
+			}
+		}
+	}
+	patched, err := requestpatch.ReplayWrites(read.body, reviewed, p.retryPrivacy.writes, markers)
+	if errors.Is(err, requestpatch.ErrReplayConflict) {
+		const reason = "privacy_ingress_replay_conflict"
+		attempt := inspection.attempt("not_sent", "unchecked")
+		attempt.ChannelID, attempt.Reason = channel, reason
+		inspection.Attempts = append(inspection.Attempts, attempt)
+		return settle(c, Outcome{Rejected: &Rejection{Code: reason}})
+	}
+	if err == nil {
+		err = checkIngressRouting(string(format), read.body, patched)
+	}
+	if errors.Is(err, common.ErrRequestBodyTooLarge) {
+		return storeBodyError(err)
+	}
+	if err != nil {
+		return settle(c, Outcome{Failed: &Failure{Class: errorInvalidEffect}})
+	}
+	if inspection != nil && inspection.Mode == "replace" {
+		// The original input has already been inspected for its retained
+		// evidence. A plugin-written field need not have a source input range.
+		processed := *inspection
+		processed.ConversationAudit = &audittypes.ConversationAudit{Mode: inspection.Mode}
+		before := patched
+		var immutable bool
+		patched, immutable, err = processed.scanBody(c.Request.Context(), patched, read.form, &p.media, false, nil)
+		if err != nil {
+			inspection.InspectionFailed = true
+			inspection.Attempts = append(inspection.Attempts, inspection.attempt("not_sent", ""))
+			return settle(c, Outcome{Failed: &Failure{Class: "inspection_failed"}})
+		}
+		if immutable {
+			markConversationFindings(processed.Findings, "blocked")
+			attempt := inspection.attempt("blocked", "matched")
+			attempt.Findings, attempt.MatchedCategories, attempt.OmittedFindings = processed.Findings, processed.MatchedCategories, processed.OmittedFindings
+			inspection.Attempts = append(inspection.Attempts, attempt)
+			return settle(c, Outcome{Rejected: &Rejection{Code: "sensitive_content"}})
+		}
+		inspection.replacedInput = inspection.replacedInput || !bytes.Equal(before, patched)
+		// Findings in the retained source were already counted. Record any
+		// additional occurrences from plugin edits without assigning them
+		// offsets in the original transcript.
+		for _, f := range processed.Findings {
+			for _, source := range inspection.Findings {
+				if source.Path == f.Path && source.Rule == f.Rule && source.Category == f.Category && source.Action == f.Action {
+					f.Count -= source.Count
+					break
+				}
+			}
+			if f.Count > 0 {
+				observePrivacy(&inspection.ConversationAudit, inspection.Protocol, inspection.Group, StageIngress+"/"+strings.TrimPrefix(f.Path, "/"), f.Action, []relaycommon.RequestPluginFinding{{Rule: f.Rule, Category: f.Category, Count: f.Count}})
+			}
+		}
+		inspection.OmittedFindings = max(inspection.OmittedFindings, processed.OmittedFindings)
+		for _, category := range processed.MatchedCategories {
+			if !slices.Contains(inspection.MatchedCategories, category) {
+				inspection.MatchedCategories = append(inspection.MatchedCategories, category)
+			}
+		}
+	}
+	if read.form != nil {
+		if err := read.form.check(read.body, patched); err != nil {
+			return settle(c, Outcome{Failed: &Failure{Class: errorInvalidEffect}})
+		}
+	}
+	if err = read.replace(c, patched); err != nil {
+		return storeBodyError(err)
+	}
+	return nil
+}
+
+// SelectedPrivacyIngress applies the selected channel policy to the client input, preserving previous ingress decisions and evidence on retries.
+func SelectedPrivacyIngress(c *gin.Context, channel int) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	p := planOf(c)
+	if p == nil || p.retryPrivacy == nil {
 		return false, nil, nil, nil
 	}
-	plan.submission = &submission{format: string(format)}
-	return plan.ingress(c, format, model)
+	retry := p.retryPrivacy
+	next := newConversationInspection(p.policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), retry.model, channel, types.RelayFormat(p.privacyProtocol))
+	if retry.applied {
+		if next == nil && p.inspection == nil {
+			return false, nil, nil, nil
+		}
+		if next != nil && p.inspection != nil && next.Mode == p.inspection.Mode {
+			p.inspection.MatchedExceptions = next.MatchedExceptions
+			return false, nil, nil, nil
+		}
+		if p.inspection != nil {
+			// Once a retry changes the action, retain the earlier ingress
+			// evidence with its own attempt and its original decision.
+			if n := len(p.inspection.Attempts); n != 0 {
+				attempt := &p.inspection.Attempts[n-1]
+				for _, finding := range p.inspection.Findings {
+					if !slices.Contains(attempt.Findings, finding) {
+						if len(attempt.Findings) < 64 {
+							attempt.Findings = append(attempt.Findings, finding)
+						} else {
+							attempt.OmittedFindings++
+						}
+					}
+				}
+				for _, category := range p.inspection.MatchedCategories {
+					if !slices.Contains(attempt.MatchedCategories, category) {
+						attempt.MatchedCategories = append(attempt.MatchedCategories, category)
+					}
+				}
+				attempt.OmittedFindings += p.inspection.OmittedFindings
+			}
+			p.privacyAttempts = p.inspection.Attempts
+		}
+		if next != nil {
+			next.Attempts = p.privacyAttempts
+		}
+		if err := replaceStoredBody(c, retry.original); err != nil {
+			return false, nil, nil, storeBodyError(err)
+		}
+		if p.submission != nil {
+			p.submission.base = nil
+		}
+	}
+	applied := retry.applied
+	changed, steps, record, apiErr := p.applyIngress(c, retry.format, retry.model, channel, next)
+	return applied || changed, steps, record, apiErr
 }
 
 func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	c.Set(planContextKey, p)
 	group := requestGroup(c)
 	p.capture(c, group, model, 0, nil)
 	if len(p.scope(StageIngress, group, model, 0, nil)) == 0 {
@@ -85,7 +297,7 @@ func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (
 	}
 	read := readStageBody(c)
 	user, token := requester(c)
-	outcome := p.Run(c.Request.Context(), Call{
+	outcome := p.runAudited(c.Request.Context(), Call{
 		Stage:  StageIngress,
 		Format: string(format),
 		Path:   c.Request.URL.Path,
@@ -95,10 +307,13 @@ func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (
 		Token:  token,
 		Body:   read.body,
 		form:   read.form,
-	})
+	}, &p.privacyAudit)
 	steps := auditSteps(outcome)
 	if apiErr := settle(c, outcome); apiErr != nil {
 		return false, steps, outcome.Record, apiErr
+	}
+	if retry := p.retryPrivacy; retry != nil && len(retry.writes) > 0 && p.inspection != nil && p.inspection.replacedInput {
+		retry.reviewed = read.body
 	}
 	if read.body == nil || bytes.Equal(outcome.Body, read.body) {
 		return false, steps, outcome.Record, nil
@@ -142,6 +357,15 @@ func TaskAttempt(c *gin.Context, info *relaycommon.RelayInfo) (bool, *types.NewA
 		}
 		changed = true
 	}
+	if info.ChannelMeta != nil {
+		updated, steps, record, err := SelectedPrivacyIngress(c, info.ChannelId)
+		changed = changed || updated
+		info.RequestPluginSteps = append(info.RequestPluginSteps, steps...)
+		info.RequestPluginRecord = append(info.RequestPluginRecord, record...)
+		if err != nil {
+			return changed, err
+		}
+	}
 	call := attemptCall(c, info)
 	plan.capture(c, call.Group, call.Model, call.channelType(), call.Bound)
 	call.Stage, call.Late, call.Unpriced = StageIngress, true, true
@@ -152,7 +376,7 @@ func TaskAttempt(c *gin.Context, info *relaycommon.RelayInfo) (bool, *types.NewA
 	}
 	read := readStageBody(c)
 	call.Body, call.form = read.body, read.form
-	outcome := plan.Run(c.Request.Context(), call)
+	outcome := plan.runAudited(c.Request.Context(), call, &plan.privacyAudit)
 	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 	if apiErr := settle(c, outcome); apiErr != nil {
@@ -196,7 +420,7 @@ func TaskEgress(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io
 	if gjson.ValidBytes(raw) {
 		call.Body = raw
 	}
-	outcome := plan.Run(c.Request.Context(), call)
+	outcome := plan.runAudited(c.Request.Context(), call, &plan.privacyAudit)
 	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 	if apiErr := settle(c, outcome); apiErr != nil {
@@ -222,8 +446,7 @@ func Stopped(taskErr *dto.TaskError) bool {
 
 // stageBody is the stored client body as the stage hooks read it.
 type stageBody struct {
-	storage common.BodyStorage
-	raw     []byte
+	raw []byte
 	// body is the JSON body, or the JSON object of the text fields of a
 	// multipart form body (form set); nil when the hooks cannot read it.
 	body []byte
@@ -247,7 +470,13 @@ func readStageBody(c *gin.Context) stageBody {
 	if err != nil {
 		return read
 	}
-	read.storage, read.raw = storage, raw
+	return parseStageBody(raw, boundary)
+}
+
+// parseStageBody supplies the same JSON field view for stored and retained
+// client bytes, without writing the retained bytes to temporary storage.
+func parseStageBody(raw []byte, boundary string) stageBody {
+	read := stageBody{raw: raw}
 	if boundary == "" {
 		if gjson.ValidBytes(raw) {
 			read.body = raw
@@ -334,7 +563,7 @@ func Request(c *gin.Context, info *relaycommon.RelayInfo, modifierEffort string)
 	summary := summarize(body)
 	summary.ReasoningEffort = current
 	call.Stage, call.Format, call.Body, call.Summary, call.Effort = StageRequest, string(info.RelayFormat), body, &summary, current
-	outcome := plan.Run(c.Request.Context(), call)
+	outcome := plan.runAudited(c.Request.Context(), call, &plan.privacyAudit)
 	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 	if apiErr := settle(c, outcome); apiErr != nil {
@@ -365,7 +594,7 @@ func Outbound(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte,
 	// Egress runs on the body the param override leaves.
 	for _, attempt := range attemptStages[:2] {
 		call.Stage, call.Late = attempt.stage, attempt.late
-		outcome := plan.Run(c.Request.Context(), call)
+		outcome := plan.runAudited(c.Request.Context(), call, &plan.privacyAudit)
 		info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 		info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 		if apiErr := settle(c, outcome); apiErr != nil {
@@ -391,7 +620,7 @@ func Egress(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.New
 	}
 	call := attemptCall(c, info)
 	call.Stage, call.Body, call.Headers = StageEgress, body, info.RequestPluginHeaders
-	outcome := plan.Run(c.Request.Context(), call)
+	outcome := plan.runAudited(c.Request.Context(), call, &plan.privacyAudit)
 	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 	return settle(c, outcome)
@@ -415,7 +644,7 @@ func PassThrough(c *gin.Context, info *relaycommon.RelayInfo, storage common.Bod
 				call.Body = body
 			}
 		}
-		outcome := plan.Run(c.Request.Context(), call)
+		outcome := plan.runAudited(c.Request.Context(), call, &plan.privacyAudit)
 		info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 		info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 		if apiErr := settle(c, outcome); apiErr != nil {
@@ -440,7 +669,7 @@ func attemptCall(c *gin.Context, info *relaycommon.RelayInfo) Call {
 	if info.ChannelMeta != nil {
 		call.UpstreamModel = info.UpstreamModelName
 		call.Channel = &jsplugin.TransformChannel{ID: info.ChannelId, Type: info.ChannelType}
-		call.Bound = info.ChannelSetting.RequestPlugins
+		call.Bound = planOf(c).channelBindings(info.ChannelId, info.ChannelSetting.RequestPlugins)
 	}
 	return call
 }
@@ -646,7 +875,39 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	if input.Reply != nil {
 		result.Reply, _ = common.Marshal(DryRunReply{Text: *input.Reply})
 	}
-	plan := NewPlan()
+	var plan *Plan
+	if input.Instance == nil {
+		policy := operation_setting.GetConversationAuditPolicy()
+		plan = planForPolicy(policy)
+		channel := 0
+		if input.Channel != nil {
+			channel = input.Channel.ID
+		}
+		inspection := newConversationInspection(policy, input.Group, input.Group, input.Model, channel, types.RelayFormat(input.Format))
+		if plan != nil {
+			plan.inspection = inspection
+		}
+		if inspection != nil && inspection.Mode != "off" {
+			var media *requestMedia
+			if plan != nil {
+				media = &plan.media
+			}
+			patched, immutable, err := inspection.scanBody(ctx, input.Body, nil, media, false, nil)
+			switch {
+			case err != nil && inspection.Mode != "audit":
+				result.Failed = &Failure{Class: "inspection_failed", Detail: err.Error()}
+			case immutable || inspection.Mode == "block" && len(inspection.Findings) > 0:
+				result.Rejected = &Rejection{Code: "sensitive_content"}
+			case err == nil:
+				inspection.replacedInput = !bytes.Equal(input.Body, patched)
+				result.Body = patched
+			}
+			if result.Failed != nil || result.Rejected != nil {
+				result.Reply = []byte("null")
+				return result
+			}
+		}
+	}
 	if input.Instance != nil {
 		instance := *input.Instance
 		// An unsaved instance runs on every model and channel.
@@ -656,7 +917,11 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	if plan == nil {
 		return result
 	}
-	call := Call{Format: input.Format, Path: input.Path, Model: input.Model, UpstreamModel: input.Model, Group: input.Group, User: input.User, Body: input.Body}
+	call := Call{Format: input.Format, Path: input.Path, Model: input.Model, UpstreamModel: input.Model, Group: input.Group, User: input.User, Body: result.Body}
+	bound := input.Bound
+	if input.Channel != nil {
+		bound = plan.channelBindings(input.Channel.ID, bound)
+	}
 	stages := append([]struct {
 		stage string
 		late  bool
@@ -664,7 +929,7 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	for _, run := range stages {
 		call.Stage, call.Late, call.Summary, call.Effort = run.stage, run.late, nil, ""
 		if run.stage != StageIngress || run.late {
-			call.Channel, call.Bound = input.Channel, input.Bound
+			call.Channel, call.Bound = input.Channel, bound
 		}
 		if run.stage == StageRequest {
 			call.Effort = input.ModifierEffort
@@ -675,7 +940,7 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 			summary.ReasoningEffort = call.Effort
 			call.Summary = &summary
 		}
-		outcome := plan.Run(ctx, call)
+		outcome := plan.runAudited(ctx, call, &plan.privacyAudit)
 		result.Steps = append(result.Steps, outcome.Steps...)
 		result.Record = append(result.Record, outcome.Record...)
 		if outcome.Rejected != nil || outcome.Failed != nil {
@@ -687,11 +952,20 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 		}
 		call.Body, call.Headers = outcome.Body, outcome.Headers
 	}
+	if plan.policy != nil && plan.inspection != nil && plan.inspection.checkBeforeSend() && result.Rejected == nil && result.Failed == nil {
+		attempt := plan.inspection.attempt("not_sent", "unchecked")
+		patched, outcome := plan.inspection.checkFinal(ctx, call.Body, nil, true, &plan.media, &attempt)
+		if outcome.Failed != nil || outcome.Rejected != nil {
+			result.Failed, result.Rejected = outcome.Failed, outcome.Rejected
+		} else {
+			call.Body = patched
+		}
+	}
 	result.Body = call.Body
 	if input.Reply != nil {
 		result.Reply = []byte("null")
 		if result.Rejected == nil && result.Failed == nil {
-			call.Channel, call.Bound = input.Channel, input.Bound
+			call.Channel, call.Bound = input.Channel, bound
 			result.Reply, _ = common.Marshal(dryRunReply(ctx, plan, call, *input.Reply, &result))
 		}
 	}

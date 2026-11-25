@@ -107,6 +107,9 @@ func normalizeRequestPluginInstances(instances []request_plugin_setting.Instance
 		}
 	}
 	for _, instance := range instances {
+		if instance.Plugin == model.RetiredRequestRedactionPlugin {
+			return nil, common.NewMessage("Plugin {{plugin}} has no request processing hooks", map[string]any{"plugin": instance.Plugin})
+		}
 		instance.Name = strings.TrimSpace(instance.Name)
 		if instance.Name == "" || utf8.RuneCountInString(instance.Name) > 64 {
 			return nil, common.NewMessage("Request plugin instance names must be 1 to 64 characters")

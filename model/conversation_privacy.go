@@ -30,7 +30,7 @@ func (r *ConversationRecord) setPrivacyHit(audit *types.ConversationAudit) {
 	var categories int64
 	r.PrivacyHitCategories = &categories
 	r.PrivacyHitMode, r.PrivacyHitAction = "", ""
-	if audit == nil || (audit.Mode != "audit" && audit.Mode != "block" && audit.Mode != "replace") {
+	if !audit.HasFindings() {
 		return
 	}
 	r.addPrivacyFindings(audit.MatchedCategories, audit.Findings, audit.OmittedFindings)
@@ -119,7 +119,7 @@ type ConversationPrivacyFilter struct {
 	Username       string `form:"username" binding:"max=64"`
 	StartTimestamp int64  `form:"start_timestamp" binding:"gte=0"`
 	EndTimestamp   int64  `form:"end_timestamp" binding:"gte=0"`
-	Mode           string `form:"mode" binding:"omitempty,oneof=audit block replace"`
+	Mode           string `form:"mode" binding:"omitempty,oneof=off audit block replace"`
 	Category       string `form:"category" binding:"omitempty,oneof=email phone id_card bank_card api_key ip password custom"`
 }
 
@@ -128,13 +128,12 @@ type ConversationPrivacyHit struct {
 	Mode       string   `json:"mode"`
 	Action     string   `json:"action"`
 	Categories []string `json:"categories"`
+	Rules      []string `json:"rules"`
 }
 
 func ListConversationPrivacyHits(ctx context.Context, filter ConversationPrivacyFilter, offset, limit int) ([]ConversationPrivacyHit, int64, error) {
-	query := DB.WithContext(ctx).Model(&ConversationRecord{})
-	if filter.Mode == "" {
-		query = query.Where("privacy_hit_mode IN ?", []string{"audit", "block", "replace"})
-	} else {
+	query := DB.WithContext(ctx).Model(&ConversationRecord{}).Where("privacy_hit_categories > ?", 0)
+	if filter.Mode != "" {
 		query = query.Where("privacy_hit_mode = ?", filter.Mode)
 	}
 	if filter.Username != "" {
@@ -162,16 +161,45 @@ func ListConversationPrivacyHits(ctx context.Context, filter ConversationPrivacy
 		return nil, 0, err
 	}
 	hits := make([]ConversationPrivacyHit, len(summaries))
+	ids := make([]int64, len(summaries))
+	byID := make(map[int64]int, len(summaries))
 	for i, summary := range summaries {
+		ids[i], byID[summary.ID] = summary.ID, i
 		categories := make([]string, 0, len(privacyHitCategories))
 		for j, name := range privacyHitCategories {
 			if *summary.PrivacyHitCategories&(1<<j) != 0 {
 				categories = append(categories, name)
 			}
 		}
-		hits[i] = ConversationPrivacyHit{ConversationSummary: summary, Mode: summary.PrivacyHitMode, Action: summary.PrivacyHitAction, Categories: categories}
+		hits[i] = ConversationPrivacyHit{ConversationSummary: summary, Mode: summary.PrivacyHitMode, Action: summary.PrivacyHitAction, Categories: categories, Rules: []string{}}
 	}
-	return hits, total, nil
+	if len(ids) == 0 {
+		return hits, total, nil
+	}
+	// The same evidence is present in historical and body-expired records.
+	// Stream one bounded body at a time to avoid buffering a page of transcripts.
+	rows, err := DB.WithContext(ctx).Model(&ConversationBody{}).Select("record_id, content").Where("record_id IN ?", ids).Rows()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, 0, err
+		}
+		var content struct {
+			Audit *types.ConversationAudit `json:"audit"`
+		}
+		if err := common.Unmarshal(raw, &content); err != nil {
+			return nil, 0, err
+		}
+		if content.Audit != nil {
+			hits[byID[id]].Rules = content.Audit.RuleNames()
+		}
+	}
+	return hits, total, rows.Err()
 }
 
 type ConversationPrivacyHitLocation struct {

@@ -4,6 +4,7 @@
 package requestplugin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,13 +16,16 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	audittypes "github.com/QuantumNous/new-api/types"
 	"github.com/tidwall/gjson"
 )
 
@@ -71,7 +75,16 @@ var mediaPlaceholder = regexp.MustCompile(`\[media:\d+\]`)
 // requests. A request runs its stages one after another; a Plan is not safe
 // for concurrent use.
 type Plan struct {
-	instances []request_plugin_setting.Instance
+	policy             *operation_setting.ConversationAuditPolicy
+	inspection         *conversationInspection
+	retryPrivacy       *privacyIngress
+	channelAnchors     map[int]map[string]string
+	privacyAttempts    []audittypes.ConversationAuditAttempt
+	realtimeInspection *conversationInspection
+	privacyChannels    map[int][]string
+	privacyAudit       *audittypes.ConversationAudit
+	privacyProtocol    string
+	instances          []request_plugin_setting.Instance
 	// plugins maps a plugin key to its loaded plugin, nil when it is missing,
 	// disabled or has no request processing part.
 	plugins map[string]*jsplugin.LoadedPlugin
@@ -103,8 +116,98 @@ type Plan struct {
 // an available plugin. The instances of a plugin that is missing, disabled
 // or has no request processing part do not run. Those of a plugin that is
 // enabled but did not load stay in the plan as unavailable.
-func NewPlan() *Plan {
-	return newPlanOf(request_plugin_setting.GetInstances())
+func NewPlan() *Plan { return planForPolicy(operation_setting.GetConversationAuditPolicy()) }
+
+func planForPolicy(policy *operation_setting.ConversationAuditPolicy) *Plan {
+	ordinary := request_plugin_setting.GetInstances()
+	plan := newPlanOf(ordinary)
+	if policy.Version >= 2 {
+		if len(policy.Categories) == 0 && len(policy.Rules) == 0 || policy.DefaultMode == "off" && !policy.MaskReplies && len(policy.Exceptions) == 0 {
+			return plan
+		}
+		if plan == nil {
+			plan = &Plan{plugins: map[string]*jsplugin.LoadedPlugin{}, ingressRan: map[string]bool{}}
+		}
+		plan.policy = policy
+		plan.plugins[privacyProcessor] = conversationprivacy.Processor
+		plan.replies = plan.replies || policy.MaskReplies
+		return plan
+	}
+	var profiles []string
+	used := map[string]bool{}
+	profileIDs := map[string]string{}
+	if len(policy.Profiles) > 0 {
+		for _, instance := range ordinary {
+			used[instance.ID] = true
+		}
+	}
+	anchors := map[string]string{}
+	for _, profile := range policy.Profiles {
+		if !profile.Enabled {
+			continue
+		}
+		if plan == nil {
+			plan = &Plan{plugins: map[string]*jsplugin.LoadedPlugin{}, ingressRan: map[string]bool{}}
+		}
+		if plan.privacyChannels == nil {
+			plan.privacyChannels = map[int][]string{}
+			plan.channelAnchors = map[int]map[string]string{}
+			plan.plugins[privacyProcessor] = conversationprivacy.Processor
+		}
+		id := privacyProfilePrefix + profile.ID
+		for used[id] {
+			id = "$" + id
+		}
+		used[id] = true
+		profileIDs[profile.ID] = id
+		profiles = append(profiles, id)
+		anchors[id] = profile.BeforeInstance
+		plan.instances = append(plan.instances, request_plugin_setting.Instance{
+			ID: id, Name: profile.Name, Plugin: privacyProcessor, Enabled: true, Global: profile.Global,
+			Groups: profile.Groups, Models: profile.Models, Config: profile.Config,
+		})
+		plan.replies = plan.replies || gjson.GetBytes(profile.Config, "replies").Bool()
+		for _, channel := range profile.Channels {
+			plan.privacyChannels[channel] = append(plan.privacyChannels[channel], id)
+			if anchor := profile.ChannelBeforeInstance[channel]; anchor != "" {
+				if plan.channelAnchors[channel] == nil {
+					plan.channelAnchors[channel] = map[string]string{}
+				}
+				plan.channelAnchors[channel][id] = anchor
+			}
+		}
+	}
+	if len(profiles) == 0 {
+		return plan
+	}
+	ids := make([]string, 0, len(ordinary))
+	for _, instance := range ordinary {
+		ids = append(ids, instance.ID)
+	}
+	rank := map[string]int{}
+	for i, id := range orderedPrivacyIDs(ids, profiles, anchors) {
+		rank[id] = i
+	}
+	slices.SortStableFunc(plan.instances, func(a, b request_plugin_setting.Instance) int { return cmp.Compare(rank[a.ID], rank[b.ID]) })
+	for channel, order := range policy.ChannelProfileOrder {
+		if len(plan.privacyChannels[channel]) < 2 {
+			continue
+		}
+		bound := plan.privacyChannels[channel]
+		ordered := make([]string, 0, len(bound))
+		for _, id := range order {
+			if key := profileIDs[id]; slices.Contains(bound, key) && !slices.Contains(ordered, key) {
+				ordered = append(ordered, key)
+			}
+		}
+		for _, id := range bound {
+			if !slices.Contains(ordered, id) {
+				ordered = append(ordered, id)
+			}
+		}
+		plan.privacyChannels[channel] = ordered
+	}
+	return plan
 }
 
 // unloadedPlugins maps the key of each plugin the last plugin sync found
@@ -141,7 +244,7 @@ func newPlanOf(instances []request_plugin_setting.Instance) *Plan {
 	var plan *Plan
 	var plugins map[string]*jsplugin.LoadedPlugin
 	for _, instance := range instances {
-		if !instance.Enabled {
+		if !instance.Enabled || instance.Plugin == privacyProcessor {
 			continue
 		}
 		if plugins == nil {
@@ -209,6 +312,9 @@ func (p *Plan) scope(stage, group, model string, channelType int, bound []string
 	base := reasoning.ParseModelModifiers(model).Base
 	var scoped []*request_plugin_setting.Instance
 	add := func(instance *request_plugin_setting.Instance) {
+		if instance.Plugin == privacyProcessor && stage == StageReply && !gjson.GetBytes(instance.Config, "replies").Bool() {
+			return
+		}
 		if slices.Contains(scoped, instance) {
 			return
 		}
@@ -222,6 +328,9 @@ func (p *Plan) scope(stage, group, model string, channelType int, bound []string
 			return
 		}
 		scoped = append(scoped, instance)
+	}
+	if p.policy != nil && (stage == StageReply && p.policy.MaskReplies || stage == StageEgress && p.readOnlyEgress(channelType) && p.inspection != nil && p.inspection.checkBeforeSend()) {
+		scoped = append(scoped, &request_plugin_setting.Instance{Plugin: privacyProcessor, ID: privacyProcessor})
 	}
 	for i := range p.instances {
 		instance := &p.instances[i]
@@ -308,6 +417,7 @@ type Call struct {
 // Step is the audit record of one instance run, with the error text an
 // administrator's dry run shows, which is never logged.
 type Step struct {
+	privacyFindings []jsplugin.TransformFinding
 	relaycommon.RequestPluginStep
 	// Detail is the error class and text.
 	Detail string `json:"error,omitempty"`
@@ -350,6 +460,9 @@ type Outcome struct {
 func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 	outcome := Outcome{Body: call.Body, Headers: call.Headers}
 	for _, instance := range p.scope(call.Stage, call.Group, call.Model, call.channelType(), call.Bound) {
+		if p.policy != nil && instance.Plugin == privacyProcessor {
+			continue
+		}
 		if call.Stage == StageIngress {
 			if call.Late && p.ingressRan[instance.ID] {
 				continue
@@ -384,6 +497,9 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 		started := time.Now()
 		next, class, err := p.runInstance(ctx, call, instance, plugin, outcome.Body, outcome.Headers)
 		step.DurationMS = time.Since(started).Milliseconds()
+		if instance.Plugin == privacyProcessor {
+			step.privacyFindings = next.findings
+		}
 		for _, finding := range next.findings {
 			step.Findings = append(step.Findings, relaycommon.RequestPluginFinding{Rule: finding.Rule, Category: finding.Category, Count: finding.Count})
 		}
@@ -592,18 +708,11 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		}
 	}
 	if call.Stage == StageIngress {
-		// Routing, rate limits and the billing estimate already read them.
-		guarded := []string{"model", "stream"}
-		if call.Format == string(types.RelayFormatMjProxy) {
-			// A Midjourney submission's model derives from these.
-			guarded = append(guarded, "action", "customId", "content")
-		}
-		for _, field := range guarded {
-			if gjson.GetBytes(body, field).Raw != gjson.GetBytes(next.body, field).Raw {
-				return change{}, errorGuard, fmt.Errorf("ingress effects must not change %s", field)
-			}
+		if err := checkIngressRouting(call.Format, body, next.body); err != nil {
+			return change{}, errorGuard, err
 		}
 	}
+
 	if call.Stage == StageOutbound || call.Late && !call.Unpriced {
 		if err = relaycommon.SameBillingFields(body, next.body); err != nil {
 			return change{}, errorGuard, err
@@ -617,7 +726,32 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		}
 		next.record.Attachments, next.record.MoreAttachments = attachments.record()
 	}
+	if p.retryPrivacy != nil && call.Stage == StageIngress && !call.Late {
+		// Persist the effective writes only after this instance has passed its
+		// guards. Tests have already run against the view the plugin approved.
+		for _, effect := range patches {
+			for _, op := range effect.Ops {
+				if op.Op != "test" {
+					p.retryPrivacy.writes = append(p.retryPrivacy.writes, op)
+				}
+			}
+		}
+	}
 	return next, "", nil
+}
+
+// The model and streaming mode have already been used for routing.
+func checkIngressRouting(format string, before, after []byte) error {
+	guarded := []string{"model", "stream"}
+	if format == string(types.RelayFormatMjProxy) {
+		guarded = append(guarded, "action", "customId", "content")
+	}
+	for _, field := range guarded {
+		if gjson.GetBytes(before, field).Raw != gjson.GetBytes(after, field).Raw {
+			return fmt.Errorf("ingress effects must not change %s", field)
+		}
+	}
+	return nil
 }
 
 // queuedHeaders are the business headers queued header.patch effects set, as

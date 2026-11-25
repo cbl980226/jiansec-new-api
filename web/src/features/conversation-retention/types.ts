@@ -68,8 +68,9 @@ export type PrivacyHitAction =
   | 'unknown'
 
 export interface PrivacyHit extends ConversationSummary {
-  mode: Exclude<AuditMode, 'off'>
+  mode: AuditMode
   categories: string[]
+  rules?: string[]
   action: PrivacyHitAction
 }
 
@@ -93,6 +94,8 @@ export interface AuditFinding {
 }
 
 export interface ConversationAudit {
+  policy_version?: number
+  matched_exceptions?: ScopeException[]
   mode: AuditMode
   group: string
   inspection_failed?: boolean
@@ -100,8 +103,11 @@ export interface ConversationAudit {
   omitted_findings?: number
   findings: AuditFinding[]
   attempts: {
+    policy_version?: number
+    matched_exceptions?: ScopeException[]
     destination?: string
     channel_id?: number
+    reason?: string
     outcome: 'blocked' | 'sent' | 'unknown' | 'not_sent'
     content_status?: 'clear' | 'matched' | 'unchecked'
     findings?: AuditFinding[]
@@ -110,10 +116,27 @@ export interface ConversationAudit {
   }[]
 }
 
+export type PrivacyScope = 'account_group' | 'route_group' | 'model' | 'channel'
+export interface ScopeException {
+  scope: PrivacyScope
+  value: string
+  mode: AuditMode
+}
+
 export interface AuditPolicy {
+  version: 1 | 2
   default_mode: AuditMode
-  groups: Record<string, AuditMode>
-  rules: { name: string; pattern: string; category: 'custom' | 'api_key' }[]
+  categories: string[]
+  rules: {
+    name: string
+    pattern: string
+    category: 'custom' | 'api_key'
+    replacement?: string
+  }[]
+  replacement: string
+  final_check: 'reject' | 'off'
+  mask_replies: boolean
+  exceptions: ScopeException[]
 }
 
 export interface ConversationFilters {

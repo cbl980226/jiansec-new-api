@@ -22,7 +22,11 @@ var requestPluginHooks = map[string][]string{
 	"image-compress":     {"outbound"},
 	"param-override":     {"outbound"},
 	"request-filter":     {"ingress", "egress", "reply"},
-	"request-redact":     {"ingress", "egress", "reply"},
+}
+
+func TestConversationPrivacyDoesNotInstallAPlugin(t *testing.T) {
+	_, exists := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+	assert.False(t, exists)
 }
 
 func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing.T) {

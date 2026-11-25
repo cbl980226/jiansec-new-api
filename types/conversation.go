@@ -34,17 +34,61 @@ type ConversationContent struct {
 }
 
 // ConversationAudit records the policy and structured findings for a single model request.
+type ConversationAuditException struct {
+	Scope string `json:"scope"`
+	Value string `json:"value"`
+	Mode  string `json:"mode"`
+}
+
 type ConversationAudit struct {
-	Mode              string                     `json:"mode"`
-	Group             string                     `json:"group"`
-	Findings          []ConversationAuditFinding `json:"findings"`
-	Attempts          []ConversationAuditAttempt `json:"attempts"`
-	MatchedCategories []string                   `json:"matched_categories,omitempty"`
-	OmittedFindings   int                        `json:"omitted_findings,omitempty"`
-	InspectionFailed  bool                       `json:"inspection_failed,omitempty"`
+	PolicyVersion     int                          `json:"policy_version,omitempty"`
+	MatchedExceptions []ConversationAuditException `json:"matched_exceptions,omitempty"`
+	Protocol          string                       `json:"protocol,omitempty"`
+	Mode              string                       `json:"mode"`
+	Group             string                       `json:"group"`
+	Findings          []ConversationAuditFinding   `json:"findings"`
+	Attempts          []ConversationAuditAttempt   `json:"attempts"`
+	MatchedCategories []string                     `json:"matched_categories,omitempty"`
+	OmittedFindings   int                          `json:"omitted_findings,omitempty"`
+	InspectionFailed  bool                         `json:"inspection_failed,omitempty"`
 	// InputRanges is requested only for ingress and transferred to retained
 	// input parts. It is never serialized into the longer-lived audit evidence.
 	InputRanges map[string]ConversationPartRanges `json:"-"`
+}
+
+// HasFindings includes hits known only from an omitted or outbound finding.
+func (a *ConversationAudit) HasFindings() bool {
+	if a == nil {
+		return false
+	}
+	if len(a.Findings) > 0 || len(a.MatchedCategories) > 0 || a.OmittedFindings > 0 {
+		return true
+	}
+	for _, attempt := range a.Attempts {
+		if len(attempt.Findings) > 0 || len(attempt.MatchedCategories) > 0 || attempt.OmittedFindings > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// RuleNames returns distinct rule names in their first observed order.
+func (a *ConversationAudit) RuleNames() []string {
+	names := []string{}
+	seen := make(map[string]bool)
+	add := func(findings []ConversationAuditFinding) {
+		for _, finding := range findings {
+			if finding.Rule != "" && !seen[finding.Rule] {
+				names = append(names, finding.Rule)
+				seen[finding.Rule] = true
+			}
+		}
+	}
+	add(a.Findings)
+	for _, attempt := range a.Attempts {
+		add(attempt.Findings)
+	}
+	return names
 }
 
 type ConversationAuditFinding struct {
@@ -57,11 +101,15 @@ type ConversationAuditFinding struct {
 }
 
 type ConversationAuditAttempt struct {
-	ChannelID         int                        `json:"channel_id,omitempty"`
-	Destination       string                     `json:"destination,omitempty"`
-	Outcome           string                     `json:"outcome"`
-	ContentStatus     string                     `json:"content_status,omitempty"`
-	Findings          []ConversationAuditFinding `json:"findings,omitempty"`
-	MatchedCategories []string                   `json:"matched_categories,omitempty"`
-	OmittedFindings   int                        `json:"omitted_findings,omitempty"`
+	Reason            string                       `json:"reason,omitempty"`
+	PolicyVersion     int                          `json:"policy_version,omitempty"`
+	Mode              string                       `json:"mode,omitempty"`
+	MatchedExceptions []ConversationAuditException `json:"matched_exceptions,omitempty"`
+	ChannelID         int                          `json:"channel_id,omitempty"`
+	Destination       string                       `json:"destination,omitempty"`
+	Outcome           string                       `json:"outcome"`
+	ContentStatus     string                       `json:"content_status,omitempty"`
+	Findings          []ConversationAuditFinding   `json:"findings,omitempty"`
+	MatchedCategories []string                     `json:"matched_categories,omitempty"`
+	OmittedFindings   int                          `json:"omitted_findings,omitempty"`
 }

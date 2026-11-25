@@ -2,10 +2,12 @@ package conversation
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -16,7 +18,8 @@ type Realtime struct {
 	mu             sync.Mutex
 	template       *Capture
 	pending        *Capture
-	active         *Capture
+	responses      map[string]*Capture
+	latestID       string
 	sequence       int
 	transcriptions int
 	closed         bool
@@ -25,7 +28,7 @@ type Realtime struct {
 
 func NewRealtime(c *gin.Context) *Realtime {
 	template := New(c, "openai_realtime")
-	return &Realtime{template: template, pending: &Capture{record: template.record, purpose: template.purpose}}
+	return &Realtime{template: template, pending: &Capture{record: template.record, purpose: template.purpose}, responses: make(map[string]*Capture)}
 }
 func (s *Realtime) ClientEvent(data []byte) {
 	s.mu.Lock()
@@ -63,16 +66,49 @@ func (s *Realtime) ClientEvent(data []byte) {
 		}
 	}
 }
-func (s *Realtime) begin() {
-	if s.active != nil {
-		s.active.Finish(200, true)
+func (s *Realtime) begin(id string) *Capture {
+	if current := s.responses[id]; current != nil {
+		return current
 	}
-	s.active = s.pending
-	s.active.record.CreatedAt = time.Now().Unix()
-	s.active.record.RequestID = fmt.Sprintf("%s-rt-%d", s.template.record.RequestID, s.sequence)
+	current := s.pending
+	current.record.CreatedAt = time.Now().Unix()
+	current.record.RequestID = fmt.Sprintf("%s-rt-%d", s.template.record.RequestID, s.sequence)
 	s.sequence++
+	s.responses[id], s.latestID = current, id
 	s.pending = &Capture{record: s.template.record, purpose: s.template.purpose}
 	s.audioSeen = false
+	return current
+}
+
+// Audit associates a client event with the next turn and a reply with its server response ID.
+func (s *Realtime) Audit(responseID string, evidence *types.ConversationAudit) {
+	if evidence == nil || (!evidence.HasFindings() && !evidence.InspectionFailed) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	target := s.pending
+	if responseID != "" {
+		target = s.begin(responseID)
+	}
+	if target.audit == nil {
+		target.audit = evidence
+		return
+	}
+	audit := target.audit
+	audit.InspectionFailed = audit.InspectionFailed || evidence.InspectionFailed
+	const maxFindings = 64
+	for _, category := range evidence.MatchedCategories {
+		if !slices.Contains(audit.MatchedCategories, category) {
+			audit.MatchedCategories = append(audit.MatchedCategories, category)
+		}
+	}
+	n := min(max(0, maxFindings-len(audit.Findings)), len(evidence.Findings))
+	audit.Findings = append(audit.Findings, evidence.Findings[:n]...)
+	audit.OmittedFindings += evidence.OmittedFindings + len(evidence.Findings) - n
 }
 func (s *Realtime) ServerEvent(data []byte) {
 	s.mu.Lock()
@@ -85,8 +121,8 @@ func (s *Realtime) ServerEvent(data []byte) {
 		return
 	}
 	if len(data) > maxEventBytes {
-		if s.active != nil {
-			s.active.Fail("parse")
+		if current := s.responses[s.latestID]; current != nil {
+			current.Fail("parse")
 		} else {
 			s.pending.Fail("parse")
 		}
@@ -94,8 +130,8 @@ func (s *Realtime) ServerEvent(data []byte) {
 	}
 	var event map[string]any
 	if err := common.Unmarshal(data, &event); err != nil {
-		if s.active != nil {
-			s.active.Fail("parse")
+		if current := s.responses[s.latestID]; current != nil {
+			current.Fail("parse")
 		} else {
 			s.pending.Fail("parse")
 		}
@@ -152,19 +188,32 @@ func (s *Realtime) ServerEvent(data []byte) {
 		transcription.Finish(200, true)
 		return
 	}
-	if kind == "response.created" {
-		s.begin()
+	id := str(event["response_id"])
+	if id == "" {
+		id = str(object(event["response"])["id"])
 	}
-	if s.active == nil {
-		if kind != "response.done" && kind != "error" {
+	if id == "" {
+		id = s.latestID
+	}
+	current := s.responses[id]
+	if current == nil {
+		if kind != "response.created" && kind != "response.done" && kind != "error" {
 			return
 		}
-		s.begin()
+		current = s.begin(id)
 	}
-	s.active.Event(data)
+	current.Event(data)
 	if kind == "response.done" {
-		s.active.Finish(200, true)
-		s.active = nil
+		current.Finish(200, true)
+		delete(s.responses, id)
+		if id == s.latestID {
+			s.latestID = ""
+			if len(s.responses) == 1 {
+				for remaining := range s.responses {
+					s.latestID = remaining
+				}
+			}
+		}
 	}
 }
 func (s *Realtime) Close() {
@@ -174,11 +223,11 @@ func (s *Realtime) Close() {
 		return
 	}
 	s.closed = true
-	if s.active != nil {
-		s.active.Finish(200, true)
-		s.active = nil
+	for _, current := range s.responses {
+		current.Finish(200, true)
 	}
-	if len(s.pending.in.parts) > 0 || s.pending.record.CaptureError != "" {
+	clear(s.responses)
+	if len(s.pending.in.parts) > 0 || s.pending.record.CaptureError != "" || s.pending.audit != nil {
 		s.pending.record.CreatedAt = time.Now().Unix()
 		s.pending.record.RequestID = fmt.Sprintf("%s-rt-%d", s.template.record.RequestID, s.sequence)
 		s.pending.Finish(200, true)

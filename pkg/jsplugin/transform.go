@@ -107,6 +107,28 @@ func decodeTransformScope(value any) (*TransformScope, error) {
 	return scope, nil
 }
 
+// CompileTextProcessor prepares a gateway-owned module for the same validated
+// request, attachment and reply operations as other transforms. It does not
+// register a factory or consult the plugin registry.
+func CompileTextProcessor(source, name string) (*LoadedPlugin, error) {
+	engine, err := Compile(source, Options{Key: name})
+	if err != nil {
+		return nil, err
+	}
+	_, fields, err := engine.exportWithMemberJSON(context.Background(), "settings", "schema")
+	if err != nil {
+		return nil, err
+	}
+	schema, err := decodeConfigSchema(fields[0])
+	if err != nil {
+		return nil, err
+	}
+	return &LoadedPlugin{Engine: engine, builtinTextProcessor: true, Meta: Meta{
+		Key: name, Name: name, ConfigSchema: schema,
+		transformHooks: []string{"ingress", "egress", ReplyHook},
+	}}, nil
+}
+
 // HasTransformPart reports whether the plugin exports a stage hook.
 func (m Meta) HasTransformPart() bool {
 	return len(m.transformHooks) > 0
@@ -200,10 +222,11 @@ type TransformRequest struct {
 }
 
 type TransformFinding struct {
-	Rule     string `json:"rule"`
-	Category string `json:"category,omitempty"`
-	Path     string `json:"path,omitempty"`
-	Count    int    `json:"count"`
+	Unchanged int    `json:"-"` // matches the native privacy processor could not rewrite
+	Rule      string `json:"rule"`
+	Category  string `json:"category,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Count     int    `json:"count"`
 }
 
 // TransformResult is a stage hook result whose shape CallTransform checked.
@@ -321,7 +344,7 @@ func (p *LoadedPlugin) CallTransform(ctx context.Context, tctx TransformContext,
 		failure.classify(err)
 		return TransformResult{}, failure
 	}
-	decoded, reason := decodeTransformResult(result, effects)
+	decoded, reason := decodeTransformResult(result, effects, p.builtinTextProcessor)
 	if reason != "" {
 		failure.Class, failure.reason = TransformErrorResult, reason
 		return TransformResult{}, failure
@@ -397,7 +420,7 @@ func (e *TransformError) classify(err error) {
 // effects?, findings?} or {action: "reject", code, message?, ruleId?,
 // findings?}. The reason it returns names the member at fault, never its
 // value.
-func decodeTransformResult(result any, effects json.RawMessage) (TransformResult, string) {
+func decodeTransformResult(result any, effects json.RawMessage, builtin bool) (TransformResult, string) {
 	object, ok := result.(map[string]any)
 	if !ok {
 		return TransformResult{}, "the result must be an object"
@@ -405,7 +428,7 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 	action, _ := object["action"].(string)
 	decoded := TransformResult{Action: action}
 	var reason string
-	if decoded.Notice, decoded.Findings, reason = decodeNoticeAndFindings(object); reason != "" {
+	if decoded.Notice, decoded.Findings, reason = decodeNoticeAndFindings(object, builtin); reason != "" {
 		return TransformResult{}, reason
 	}
 	switch action {
@@ -446,7 +469,7 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 
 // decodeNoticeAndFindings reads the notice and findings members a stage or
 // reply hook result shares.
-func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformFinding, string) {
+func decodeNoticeAndFindings(object map[string]any, builtin bool) (LocalizedText, []TransformFinding, string) {
 	var notice LocalizedText
 	var findings []TransformFinding
 	if object["notice"] != nil {
@@ -472,7 +495,11 @@ func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformF
 		if !isObject {
 			return nil, nil, subject + " must be an object"
 		}
-		if err := allowMembers(finding, subject, "rule", "category", "path", "count"); err != nil {
+		fields := []string{"rule", "category", "path", "count"}
+		if builtin {
+			fields = append(fields, "unchanged")
+		}
+		if err := allowMembers(finding, subject, fields...); err != nil {
 			return nil, nil, err.Error()
 		}
 		var entry TransformFinding
@@ -492,6 +519,13 @@ func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformF
 			return nil, nil, subject + ".count must be a non-negative integer"
 		}
 		entry.Count = int(count)
+		if value, ok := finding["unchanged"]; ok {
+			n, valid := integerValue(value)
+			if !valid || n < 0 || n > count {
+				return nil, nil, subject + ".unchanged exceeds the match count"
+			}
+			entry.Unchanged = int(n)
+		}
 		findings = append(findings, entry)
 	}
 	return notice, findings, ""
@@ -509,6 +543,7 @@ type ReplyOutput struct {
 
 // ReplyMask is a span of one output's Text to replace, in UTF-16 code units.
 type ReplyMask struct {
+	Rule     string `json:"-"` // internal audit rule, when the gateway masks a reply
 	Index    int
 	Start    int
 	End      int
@@ -531,6 +566,19 @@ type ReplyResult struct {
 // text. utils.fetch uses the Fetcher of ctx. Every error is a
 // *TransformError.
 func (p *LoadedPlugin) CallReply(ctx context.Context, tctx TransformContext, stream bool, outputs []ReplyOutput) (ReplyResult, error) {
+	return p.callReply(ctx, tctx, stream, outputs, ReplyHook, nil)
+}
+
+// CallTextInspectionReply runs the embedded privacy detector through the same
+// UTF-16 range validation and buffering limits as other reply checks.
+func (p *LoadedPlugin) CallTextInspectionReply(ctx context.Context, stream bool, outputs []ReplyOutput, options, rules, validateIP any) (ReplyResult, error) {
+	if !p.builtinTextProcessor {
+		return ReplyResult{}, fmt.Errorf("reply inspection requires a built-in processor")
+	}
+	return p.callReply(ctx, TransformContext{}, stream, outputs, "inspectReply", []any{options, rules, validateIP})
+}
+
+func (p *LoadedPlugin) callReply(ctx context.Context, tctx TransformContext, stream bool, outputs []ReplyOutput, hook string, args []any) (ReplyResult, error) {
 	failure := &TransformError{Plugin: p.Meta.Key, Hook: ReplyHook, Class: TransformErrorFailed}
 	if !slices.Contains(p.Meta.transformHooks, ReplyHook) {
 		failure.reason = "the plugin does not export it"
@@ -545,12 +593,16 @@ func (p *LoadedPlugin) CallReply(ctx context.Context, tctx TransformContext, str
 	}
 	tctx.keywordFields = p.Meta.ConfigSchema.KeywordFields()
 	callCtx := context.WithValue(ctx, transformContextKey{}, &tctx)
-	result, _, err := p.Engine.call(callCtx, callOptions{}, ReplyHook, nil, p.transformHookContext(&tctx), map[string]any{"stream": stream, "outputs": items})
+	if hook == ReplyHook {
+		args = []any{p.transformHookContext(&tctx)}
+	}
+	args = append(args, map[string]any{"stream": stream, "outputs": items})
+	result, _, err := p.Engine.call(callCtx, callOptions{}, hook, nil, args...)
 	if err != nil {
 		failure.classify(err)
 		return ReplyResult{}, failure
 	}
-	decoded, reason := decodeReplyResult(result, lengths)
+	decoded, reason := decodeReplyResult(result, lengths, p.builtinTextProcessor)
 	if reason != "" {
 		failure.Class, failure.reason = TransformErrorResult, reason
 		return ReplyResult{}, failure
@@ -562,7 +614,7 @@ func (p *LoadedPlugin) CallReply(ctx context.Context, tctx TransformContext, str
 // hold?, findings?, notice?} or {action: "stop", code, message?, findings?,
 // notice?}. lengths are the UTF-16 lengths of the texts by output index. The
 // reason it returns names the member at fault, never its value.
-func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
+func decodeReplyResult(result any, lengths map[int]int, builtin bool) (ReplyResult, string) {
 	object, ok := result.(map[string]any)
 	if !ok {
 		return ReplyResult{}, "the result must be an object"
@@ -570,7 +622,7 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 	action, _ := object["action"].(string)
 	decoded := ReplyResult{Action: action}
 	var reason string
-	if decoded.Notice, decoded.Findings, reason = decodeNoticeAndFindings(object); reason != "" {
+	if decoded.Notice, decoded.Findings, reason = decodeNoticeAndFindings(object, false); reason != "" {
 		return ReplyResult{}, reason
 	}
 	switch action {
@@ -598,7 +650,13 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 			if !isObject {
 				return ReplyResult{}, subject + " must be an object"
 			}
-			if err := allowMembers(mask, subject, "index", "start", "end", "category"); err != nil {
+			fields := []string{"index", "start", "end", "category"}
+			rule := ""
+			if builtin {
+				fields = append(fields, "rule")
+				rule, _ = mask["rule"].(string)
+			}
+			if err := allowMembers(mask, subject, fields...); err != nil {
 				return ReplyResult{}, err.Error()
 			}
 			output, isInteger := integerValue(mask["index"])
@@ -615,7 +673,7 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 			if err != nil || utf8.RuneCountInString(category) > maxTransformTextRunes {
 				return ReplyResult{}, fmt.Sprintf("%s.category must be a string of at most %d characters", subject, maxTransformTextRunes)
 			}
-			decoded.Masks = append(decoded.Masks, ReplyMask{Index: int(output), Start: int(start), End: int(end), Category: category})
+			decoded.Masks = append(decoded.Masks, ReplyMask{Index: int(output), Start: int(start), End: int(end), Category: category, Rule: rule})
 		}
 	case "pass":
 		if err := allowMembers(object, "", "action"); err != nil {

@@ -36,7 +36,7 @@ import { RequestPluginConfigModelValues } from './request-plugin-config-model-va
 import { RequestPluginConfigRows } from './request-plugin-config-rows'
 
 type RequestPluginConfigFormProps = {
-  pluginKey: string
+  pluginKey?: string
   schema?: RequestPluginConfigSchema
   draft: RequestPluginConfigDraft
   /** Every problem in the draft, keyed as fromRequestPluginConfigDraft does. */

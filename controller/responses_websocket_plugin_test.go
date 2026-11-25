@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	apptypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -197,7 +198,16 @@ func stripRecordNames(t *testing.T, raw string) string {
 	return string(encoded)
 }
 
+func enableWSConversationPrivacy(t *testing.T) {
+	t.Helper()
+	previous, err := common.Marshal(operation_setting.GetConversationAuditPolicy())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, operation_setting.LoadConversationAuditPolicy(string(previous))) })
+	require.NoError(t, operation_setting.LoadConversationAuditPolicy(`{"default_mode":"off","profiles":[{"id":"staff","name":"Staff","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"staff-id","pattern":"question-0|Realtime user question"}]}}]}`))
+}
+
 func TestConversationRetentionResponsesWebSocket(t *testing.T) {
+	enableWSConversationPrivacy(t)
 	answer := strings.Repeat("答", 20000)
 	arguments := strings.Repeat("argument", 1400)
 	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
@@ -255,6 +265,10 @@ func TestConversationRetentionResponsesWebSocket(t *testing.T) {
 		want := answer
 		if detail.Input[0].Text == "question-1" {
 			want = "second-terminal-answer"
+			assert.Nil(t, detail.Audit)
+		} else {
+			require.NotNil(t, detail.Audit)
+			assert.Equal(t, []string{"staff-id"}, detail.Audit.RuleNames())
 		}
 		count, total := 0, 0
 		for _, part := range detail.Output {
@@ -330,8 +344,24 @@ func readRetainedWSConversations(t *testing.T) []model.ConversationDetail {
 }
 
 func TestConversationRetentionRealtimeTextAndTools(t *testing.T) {
-	for _, header := range []string{"", "X-Claude-Code-Session-Id", "X-Magpie-Session", "X-Opencode-Session"} {
-		t.Run(header, func(t *testing.T) {
+	enableWSConversationPrivacy(t)
+	for _, tc := range []struct {
+		name, header string
+		unified      bool
+	}{
+		{"session ID", "", false},
+		{"Claude session", "X-Claude-Code-Session-Id", false},
+		{"Magpie session", "X-Magpie-Session", false},
+		{"Opencode session", "X-Opencode-Session", false},
+		{"multiple events with a scoped audit policy", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := tc.header
+			if tc.unified {
+				old := operation_setting.GetConversationAuditPolicy()
+				t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(old) })
+				require.NoError(t, operation_setting.LoadConversationAuditPolicy(`{"version":2,"default_mode":"off","exceptions":[{"scope":"model","value":"ws-billing","mode":"audit"}],"categories":[],"replacement":"[private]","final_check":"reject","rules":[{"category":"custom","name":"instruction-rule","pattern":"Realtime instructions"},{"category":"custom","name":"question-rule","pattern":"Realtime user question"}]}`))
+			}
 			fixture := newResponsesWSBillingTest(t, `tier("base", p * 2)`, func(ws *websocket.Conn, _ *http.Request) {
 				if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.created","session":{"id":"realtime-session"}}`))) {
 					return
@@ -408,6 +438,20 @@ func TestConversationRetentionRealtimeTextAndTools(t *testing.T) {
 			assert.Len(t, detail.Input, 2)
 			assert.Contains(t, detail.Input, apptypes.ConversationPart{Role: "system", Kind: "context", Text: "Realtime instructions"})
 			assert.Contains(t, detail.Input, apptypes.ConversationPart{Role: "user", Kind: "text", Text: "Realtime user question"})
+			require.NotNil(t, detail.Audit)
+			if tc.unified {
+				assert.Equal(t, []apptypes.ConversationAuditException{{Scope: "model", Value: "ws-billing", Mode: "audit"}}, detail.Audit.MatchedExceptions)
+				var rules []string
+				for _, finding := range detail.Audit.Findings {
+					if strings.HasPrefix(finding.Path, "egress/") {
+						assert.Equal(t, "observed", finding.Action)
+						rules = append(rules, finding.Rule)
+					}
+				}
+				assert.ElementsMatch(t, []string{"instruction-rule", "question-rule"}, rules)
+			} else {
+				assert.Equal(t, []string{"staff-id"}, detail.Audit.RuleNames())
+			}
 			require.Len(t, detail.Output, 1)
 			assert.Equal(t, "realtime answer", detail.Output[0].Text)
 		})

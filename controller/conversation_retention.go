@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -125,8 +126,21 @@ func GetConversationRetentionSettings(c *gin.Context) {
 	common.ApiSuccess(c, operation_setting.ConversationRetentionSnapshot())
 }
 
+// The previous dashboard round-trips fields it does not edit. Give it a group
+// map to render alongside the unified form's exceptions without persisting two
+// sources of truth.
+type dashboardAuditPolicy struct {
+	*operation_setting.ConversationAuditPolicy
+	Groups map[string]string `json:"groups"`
+}
+
+func currentDashboardAuditPolicy() dashboardAuditPolicy {
+	policy := operation_setting.GetConversationAuditPolicy()
+	return dashboardAuditPolicy{ConversationAuditPolicy: policy, Groups: policy.AccountGroupModes()}
+}
+
 func GetConversationAuditPolicy(c *gin.Context) {
-	common.ApiSuccess(c, operation_setting.GetConversationAuditPolicy())
+	common.ApiSuccess(c, currentDashboardAuditPolicy())
 }
 
 func UpdateConversationAuditPolicy(c *gin.Context) {
@@ -146,10 +160,7 @@ type conversationAuditSettings struct {
 }
 
 func GetConversationAuditSettings(c *gin.Context) {
-	common.ApiSuccess(c, conversationAuditSettings{
-		Policy:    operation_setting.GetConversationAuditPolicy(),
-		Retention: operation_setting.ConversationRetentionSnapshot(),
-	})
+	common.ApiSuccess(c, gin.H{"policy": currentDashboardAuditPolicy(), "retention": operation_setting.ConversationRetentionSnapshot()})
 }
 
 func UpdateConversationAuditSettings(c *gin.Context) {
@@ -168,6 +179,49 @@ func UpdateConversationAuditSettings(c *gin.Context) {
 }
 
 func saveConversationAuditPolicy(c *gin.Context, policy *operation_setting.ConversationAuditPolicy, options map[string]string) bool {
+	current := operation_setting.GetConversationAuditPolicy()
+	if policy.Version == 2 && policy.Groups != nil {
+		// Old clients change groups and echo exceptions. Unified clients change
+		// exceptions and may echo groups. Compare both with the current map.
+		before := current.AccountGroupModes()
+		after := policy.AccountGroupModes()
+		if !maps.Equal(policy.Groups, before) && !maps.Equal(policy.Groups, after) {
+			if !maps.Equal(after, before) {
+				common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Audit settings have changed. Reload the page and try again."))
+				return false
+			}
+			policy.SetAccountGroupModes(policy.Groups)
+		}
+		policy.Groups = nil
+	}
+	if policy.Version == 0 || policy.Version == 1 {
+		if current.Version == 2 {
+			// Pre-upgrade forms post the entire old policy even for a retention
+			// change. A differing snapshot could overwrite migrated protection.
+			if len(policy.Profiles) != 0 || len(options) > 0 && (policy.DefaultMode != current.DefaultMode ||
+				!slices.Equal(policy.Rules, current.Rules) || !maps.Equal(policy.Groups, current.AccountGroupModes())) {
+				common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Audit settings have changed. Reload the page and try again."))
+				return false
+			}
+			merged := *current
+			merged.DefaultMode = policy.DefaultMode
+			merged.Rules = slices.Clone(policy.Rules)
+			for i := range merged.Rules {
+				for _, previous := range current.Rules {
+					if previous.Name == merged.Rules[i].Name {
+						merged.Rules[i].Replacement = previous.Replacement
+						break
+					}
+				}
+			}
+			if policy.Groups != nil {
+				merged.SetAccountGroupModes(policy.Groups)
+			}
+			policy = &merged
+		} else {
+			policy.Profiles, policy.ChannelProfileOrder = current.Profiles, current.ChannelProfileOrder
+		}
+	}
 	encoded, err := common.Marshal(policy)
 	if err == nil {
 		options[operation_setting.ConversationAuditPolicyOption] = string(encoded)

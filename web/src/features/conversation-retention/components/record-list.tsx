@@ -67,6 +67,8 @@ const columnWidths: Record<string, string> = {
   created_at: 'w-40',
   username: 'w-[7.5rem]',
   categories: 'w-[10.75rem]',
+  protocol: 'w-32',
+  rules: 'w-40',
   mode: 'w-[5.5rem]',
   tool: 'w-[7.5rem]',
   actions: 'w-24',
@@ -141,6 +143,34 @@ export function RecordList(props: { auditSettings: ReactNode }) {
   }
 
   const hitColumns: ColumnDef<ListedRecord>[] = [
+    {
+      accessorKey: 'protocol',
+      header: t('Request type'),
+      cell: ({ row }) => (
+        <TruncatedCell tabIndex={0}>
+          {row.original.protocol || '—'}
+        </TruncatedCell>
+      ),
+    },
+    {
+      id: 'rules',
+      header: t('Matched rules'),
+      cell: ({ row }) => {
+        const rules = 'rules' in row.original ? row.original.rules : undefined
+        if (!rules?.length) return '—'
+        return (
+          <BadgeListCell
+            expandable
+            max={1}
+            items={rules.map((rule) => (
+              <Badge key={rule} variant='outline'>
+                {rule}
+              </Badge>
+            ))}
+          />
+        )
+      },
+    },
     {
       id: 'categories',
       header: t('Privacy category'),
@@ -464,7 +494,14 @@ export function RecordList(props: { auditSettings: ReactNode }) {
                 </AlertDescription>
               </Alert>
             )}
-            <div className='conversation-records-table bg-card overflow-hidden rounded-2xl border [&_table]:min-w-[72rem] [&_table]:table-fixed [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3'>
+            <div
+              className={cn(
+                'conversation-records-table bg-card overflow-hidden rounded-2xl border [&_table]:table-fixed [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3',
+                privacyHits
+                  ? '[&_table]:min-w-[92rem]'
+                  : '[&_table]:min-w-[72rem]'
+              )}
+            >
               <DataTablePage
                 table={table}
                 columns={columns}

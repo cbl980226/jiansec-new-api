@@ -14,12 +14,14 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
-	"github.com/QuantumNous/new-api/plugins"
+	_ "github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/stretchr/testify/assert"
@@ -34,6 +36,11 @@ func runRequestPlugin(t *testing.T, key, stage, config string, req jsplugin.Tran
 	t.Helper()
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 	require.True(t, found, key)
+	return runTransform(t, plugin, stage, config, req)
+}
+
+func runTransform(t *testing.T, plugin *jsplugin.LoadedPlugin, stage, config string, req jsplugin.TransformRequest) jsplugin.TransformResult {
+	t.Helper()
 	validated, err := plugin.ValidateConfig(json.RawMessage(config))
 	require.NoError(t, err)
 	result, err := plugin.CallTransform(t.Context(), jsplugin.TransformContext{
@@ -148,7 +155,7 @@ func TestConversationInputHighlightRanges(t *testing.T) {
 	for _, mode := range []string{"audit", "block", "replace"} {
 		t.Run(mode, func(t *testing.T) {
 			audit := &types.ConversationAudit{Mode: mode}
-			_, err := plugins.InspectConversation(t.Context(), []byte(body), rules, audit, false, map[string]int{path: 36})
+			_, err := conversationprivacy.InspectConversation(t.Context(), []byte(body), rules, audit, false, map[string]int{path: 36})
 			require.NoError(t, err)
 			assert.ElementsMatch(t, []types.ConversationRange{
 				{Start: 6, End: 23, Category: "email", Rule: "email"},
@@ -164,7 +171,7 @@ func TestConversationInputHighlightRanges(t *testing.T) {
 		body := fmt.Appendf(nil, `{"messages":[{"role":"tool","content":%q},{"role":"function","content":%q},{"role":"user","content":%q},{"role":"user","content":%q}]}`,
 			toolText, toolText, strings.Repeat(credential, 255), strings.Repeat(credential, 2))
 		audit := &types.ConversationAudit{Mode: "replace"}
-		patched, err := plugins.InspectConversation(t.Context(), body, []map[string]string{}, audit, false, map[string]int{
+		patched, err := conversationprivacy.InspectConversation(t.Context(), body, []map[string]string{}, audit, false, map[string]int{
 			"/messages/2/content": len(credential) * 255, "/messages/3/content": len(credential) * 2,
 		})
 		require.NoError(t, err)
@@ -182,14 +189,14 @@ func TestConversationInputHighlightRanges(t *testing.T) {
 		assert.Equal(t, strings.Repeat("Bearer [REDACTED] ", 2), gjson.GetBytes(patched, "messages.3.content").String())
 
 		attempt := &types.ConversationAudit{Mode: "audit"}
-		_, err = plugins.InspectConversation(t.Context(), body, []map[string]string{}, attempt, false, nil)
+		_, err = conversationprivacy.InspectConversation(t.Context(), body, []map[string]string{}, attempt, false, nil)
 		require.NoError(t, err)
 		assert.Equal(t, audit.Findings, attempt.Findings)
 		assert.Nil(t, attempt.InputRanges)
 	})
 }
 
-func TestRequestRedactPlugin(t *testing.T) {
+func TestConversationPrivacyRules(t *testing.T) {
 	chat := func(text string) string {
 		encoded, err := common.Marshal(map[string]any{"model": "gpt-test", "messages": []any{map[string]any{"role": "user", "content": text}}})
 		require.NoError(t, err)
@@ -288,7 +295,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 				{"id": "ticket", "pattern": "(?i)ticket-\\d+"}
 			]}`
 			body := chat(tc.text)
-			result := runRequestPlugin(t, "request-redact", "ingress", config, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+			result := runTransform(t, conversationprivacy.Processor, "ingress", config, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 			require.Equal(t, "continue", result.Action)
 			assert.Equal(t, tc.findings, result.Findings)
 			patched, _ := applyEffects(t, body, result)
@@ -314,7 +321,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 			"contents": [{"parts": [{"text": "d@example.com"}, {"inline_data": {"mime_type": "image/png", "data": "[media:1]"}}]}],
 			"systemInstruction": {"parts": [{"text": "13812345678"}]}
 		}`
-		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		result := runTransform(t, conversationprivacy.Processor, "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		assert.Equal(t, []jsplugin.TransformFinding{
 			{Rule: "email", Category: "email", Count: 4},
 			{Rule: "phone", Category: "phone", Count: 2},
@@ -337,7 +344,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 
 	t.Run("default password redaction preserves the account", func(t *testing.T) {
 		body := chat("临时账号密码 demo_user / Sample-Pass!42，用后请注销。")
-		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		result := runTransform(t, conversationprivacy.Processor, "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		require.Equal(t, "continue", result.Action)
 		patched, _ := applyEffects(t, body, result)
 		assert.JSONEq(t, chat("临时账号密码 demo_user / [REDACTED]，用后请注销。"), patched)
@@ -345,8 +352,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 	})
 
 	t.Run("instance form offers passwords in Chinese and selects them by default", func(t *testing.T) {
-		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
-		require.True(t, found)
+		plugin := conversationprivacy.Processor
 		categoryField := gjson.GetBytes(plugin.Meta.ConfigSchemaJSON(), "properties.categories")
 		values := categoryField.Get("items.enum").Array()
 		titles := categoryField.Get("items.enumTitles").Array()
@@ -360,17 +366,16 @@ func TestRequestRedactPlugin(t *testing.T) {
 	t.Run("the final check accepts the configured password replacement", func(t *testing.T) {
 		const config = `{"replacement":"[PASSWORD HIDDEN]"}`
 		body := chat("账号密码 demo_user / Sample-Pass!42，用后请注销。")
-		ingress := runRequestPlugin(t, "request-redact", "ingress", config, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		ingress := runTransform(t, conversationprivacy.Processor, "ingress", config, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		require.Equal(t, "continue", ingress.Action)
 		patched, _ := applyEffects(t, body, ingress)
 		assert.JSONEq(t, chat("账号密码 demo_user / [PASSWORD HIDDEN]，用后请注销。"), patched)
-		egress := runRequestPlugin(t, "request-redact", "egress", config, jsplugin.TransformRequest{Body: json.RawMessage(patched)})
+		egress := runTransform(t, conversationprivacy.Processor, "egress", config, jsplugin.TransformRequest{Body: json.RawMessage(patched)})
 		assert.Equal(t, "continue", egress.Action)
 	})
 
 	t.Run("saving compiles every custom rule", func(t *testing.T) {
-		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
-		require.True(t, found)
+		plugin := conversationprivacy.Processor
 		_, err := plugin.ValidateConfig(json.RawMessage(`{"rules": [{"id": "employee", "pattern": "(?i)emp-\\d{6}"}]}`))
 		require.NoError(t, err)
 		_, err = plugin.ValidateConfig(json.RawMessage(`{"rules": [{"id": "employee", "pattern": "EMP-\\d{6}"}, {"id": "r3", "pattern": "[unclosed"}]}`))
@@ -379,13 +384,13 @@ func TestRequestRedactPlugin(t *testing.T) {
 	})
 
 	t.Run("a custom rule without an id is named by its position", func(t *testing.T) {
-		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories": [], "rules": [{"pattern": "EMP-\\d{6}"}]}`,
+		result := runTransform(t, conversationprivacy.Processor, "ingress", `{"categories": [], "rules": [{"pattern": "EMP-\\d{6}"}]}`,
 			jsplugin.TransformRequest{Body: json.RawMessage(chat("EMP-123456"))})
 		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "rule-1", Category: "custom", Count: 1}}, result.Findings)
 	})
 
 	t.Run("a clean request gets no effects", func(t *testing.T) {
-		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(chat("hello"))})
+		result := runTransform(t, conversationprivacy.Processor, "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(chat("hello"))})
 		assert.Equal(t, "continue", result.Action)
 		assert.JSONEq(t, `[]`, string(result.Effects))
 		assert.Empty(t, result.Findings)
@@ -405,7 +410,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 	}
 	for _, tc := range egress {
 		t.Run("egress: "+tc.name, func(t *testing.T) {
-			result := runRequestPlugin(t, "request-redact", "egress", tc.config, jsplugin.TransformRequest{Body: json.RawMessage(chat(tc.text))})
+			result := runTransform(t, conversationprivacy.Processor, "egress", tc.config, jsplugin.TransformRequest{Body: json.RawMessage(chat(tc.text))})
 			if tc.ruleID == "" {
 				assert.Equal(t, "continue", result.Action)
 				return
@@ -827,6 +832,11 @@ func runReplyHook(t *testing.T, key, config string, stream, final bool, text str
 	t.Helper()
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 	require.True(t, found, key)
+	return runReply(t, plugin, config, stream, final, text)
+}
+
+func runReply(t *testing.T, plugin *jsplugin.LoadedPlugin, config string, stream, final bool, text string) jsplugin.ReplyResult {
+	t.Helper()
 	validated, err := plugin.ValidateConfig(json.RawMessage(config))
 	require.NoError(t, err)
 	ctx := jsplugin.WithFetcher(t.Context(), service.RequestPluginFetcher(plugin, validated))
@@ -862,16 +872,16 @@ func masked(text string, result jsplugin.ReplyResult) string {
 	return out.String()
 }
 
-func TestRequestRedactReply(t *testing.T) {
+func TestConversationPrivacyReplies(t *testing.T) {
 	const text = "Mail jane.doe@example.com or call +14155550123, key Bearer abcdefghijklmnop0123456789 now. 账号密码 demo_user / Sample-Pass!42，用后请注销。"
 	// Replies pass unless the instance asks for them, or when it has nothing
 	// to mask.
-	result := runReplyHook(t, "request-redact", `{}`, true, false, text)
+	result := runReply(t, conversationprivacy.Processor, `{}`, true, false, text)
 	assert.Equal(t, jsplugin.ReplyResult{Action: "pass"}, result)
-	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": []}`, true, false, text)
+	result = runReply(t, conversationprivacy.Processor, `{"replies": true, "categories": []}`, true, false, text)
 	assert.Equal(t, jsplugin.ReplyResult{Action: "pass"}, result)
 
-	result = runReplyHook(t, "request-redact", `{"replies": true}`, false, true, text)
+	result = runReply(t, conversationprivacy.Processor, `{"replies": true}`, false, true, text)
 	assert.Equal(t, 0, result.Hold)
 	assert.Equal(t, "Mail *** or call ***, key Bearer *** now. 账号密码 demo_user / ***，用后请注销。", masked(text, result))
 	var categories []string
@@ -880,9 +890,9 @@ func TestRequestRedactReply(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"email", "phone", "api_key", "password"}, categories)
 
-	// A stream holds back enough text for a match split across chunks.
-	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, "id EMP-123456, call +14155550123")
-	assert.Equal(t, 128, result.Hold)
+	// The gateway assembles safe segments before the detector runs.
+	result = runReply(t, conversationprivacy.Processor, `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, "id EMP-123456, call +14155550123")
+	assert.Zero(t, result.Hold)
 	assert.Equal(t, "id ***, call +14155550123", masked("id EMP-123456, call +14155550123", result))
 	assert.Equal(t, "custom", result.Masks[0].Category)
 }
@@ -1030,7 +1040,6 @@ func TestReplyOptionOffDryRun(t *testing.T) {
 	t.Cleanup(server.Close)
 	reply := "Mail jane.doe@example.com now."
 	for key, raw := range map[string]string{
-		"request-redact":     `{}`,
 		"request-filter":     `{"rules": [{"pattern": "jane"}]}`,
 		"content-moderation": `{"url": "` + server.URL + `/v1/moderations"}`,
 	} {
@@ -1081,7 +1090,7 @@ func TestAutoReasoningDefaultRules(t *testing.T) {
 }
 
 func TestBuiltInRequestPluginSamples(t *testing.T) {
-	for _, key := range []string{"auto-reasoning", "content-moderation", "image-compress", "param-override", "request-filter", "request-redact"} {
+	for _, key := range []string{"auto-reasoning", "content-moderation", "image-compress", "param-override", "request-filter"} {
 		t.Run(key, func(t *testing.T) {
 			plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 			require.True(t, found)
@@ -1111,16 +1120,6 @@ func TestBuiltInRequestPluginSamples(t *testing.T) {
 		return jsplugin.Sample{}
 	}
 
-	// The redaction samples carry an email and a phone number in the
-	// request and in the reply.
-	for _, lang := range []string{"en", "zh"} {
-		redact := sample("request-redact", lang)
-		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: redact.Body})
-		body, _ := applyEffects(t, string(redact.Body), result)
-		assert.Equal(t, 2, strings.Count(gjson.Get(body, "messages.0.content").Str, "[REDACTED]"), lang)
-		reply := runReplyHook(t, "request-redact", `{"replies": true}`, false, true, redact.Reply)
-		assert.Len(t, reply.Masks, 2, lang)
-	}
 	// The filter samples hit the rule its schema shows as an example.
 	for _, lang := range []string{"en", "zh"} {
 		filter := sample("request-filter", lang)
@@ -1151,7 +1150,7 @@ func TestRequestPluginsReadTaskSubmissions(t *testing.T) {
 		"content": [{"type": "text", "text": "i@example.com --ratio 16:9"}, {"type": "image_url", "image_url": {"url": "[media:1]"}}],
 		"customId": "j@example.com"
 	}`
-	result := runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+	result := runTransform(t, conversationprivacy.Processor, "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 9}}, result.Findings)
 	patched, _ := applyEffects(t, body, result)
 	assert.JSONEq(t, `{
@@ -1166,7 +1165,7 @@ func TestRequestPluginsReadTaskSubmissions(t *testing.T) {
 		"customId": "j@example.com"
 	}`, patched)
 	mj := `{"prompt": "a cat", "content": "k@example.com"}`
-	result = runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(mj)})
+	result = runTransform(t, conversationprivacy.Processor, "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(mj)})
 	assert.Empty(t, result.Findings)
 
 	filter := `{"rules": [{"id": "falcon", "pattern": "Project Falcon"}]}`
@@ -1185,7 +1184,7 @@ func TestRequestPluginsReadTaskSubmissions(t *testing.T) {
 	// On a form body the redactions are replace operations with string
 	// values, the only change a form takes.
 	form := `{"model": "sora-2", "prompt": "mail a@example.com", "seconds": "8", "tag": ["b@example.com", "x"]}`
-	result = runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(form), Form: true})
+	result = runTransform(t, conversationprivacy.Processor, "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(form), Form: true})
 	effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch)
 	require.NoError(t, err)
 	for _, effect := range effects {
@@ -1238,6 +1237,21 @@ func dryRunBuiltInAs(t *testing.T, key, format, path string, config map[string]a
 	require.NoError(t, err)
 	result := requestplugin.DryRun(t.Context(), requestplugin.DryRunInput{Format: format, Path: path, Model: "gpt", Group: "default",
 		Body: []byte(body), Instance: &request_plugin_setting.Instance{ID: "try", Name: "Try", Plugin: key, Config: validated}})
+	require.Nil(t, result.Failed)
+	return result
+}
+
+func privacyIngress(t *testing.T, config map[string]any, body string) requestplugin.Outcome {
+	t.Helper()
+	before, err := common.Marshal(operation_setting.GetConversationAuditPolicy())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, operation_setting.LoadConversationAuditPolicy(string(before))) })
+	raw, err := common.Marshal(config)
+	require.NoError(t, err)
+	require.NoError(t, operation_setting.LoadConversationAuditPolicy(`{"default_mode":"off","profiles":[{"id":"audit","name":"Audit","enabled":true,"global":true,"config":`+string(raw)+`}]}`))
+	plan := requestplugin.NewPlan()
+	require.NotNil(t, plan)
+	result := plan.Run(t.Context(), requestplugin.Call{Stage: requestplugin.StageIngress, Format: "openai", Path: "/v1/chat/completions", Model: "gpt", Body: []byte(body)})
 	require.Nil(t, result.Failed)
 	return result
 }
@@ -1398,12 +1412,12 @@ func TestRequestFilterLegacyCheckedText(t *testing.T) {
 // A text file read whole takes the redacted text. A PDF that holds a match
 // cannot be rewritten: with the check before sending on it rejects the
 // request, off it goes as it is and the record says so.
-func TestRequestRedactAttachments(t *testing.T) {
+func TestConversationPrivacyAttachments(t *testing.T) {
 	text := fileAttachment("notes.txt", "text/plain", []byte("mail jane.doe@example.com"))
 	pdf := fileAttachment("cv.pdf", "application/pdf", onePagePDF("mail jane.doe@example.com"))
 	clean := fileAttachment("clean.pdf", "application/pdf", onePagePDF("nothing here"))
 
-	result := dryRunBuiltIn(t, "request-redact", map[string]any{}, userContent(text, clean, tinyImage))
+	result := privacyIngress(t, map[string]any{}, userContent(text, clean, tinyImage))
 	require.Nil(t, result.Rejected)
 	assert.Equal(t, "data:text/plain;base64,"+base64.StdEncoding.EncodeToString([]byte("mail [REDACTED]")), gjson.GetBytes(result.Body, "messages.0.content.1.file.file_data").Str)
 	assert.Equal(t, gjson.Get(userContent(clean), "messages.0.content.1.file.file_data").Str, gjson.GetBytes(result.Body, "messages.0.content.2.file.file_data").Str)
@@ -1414,13 +1428,13 @@ func TestRequestRedactAttachments(t *testing.T) {
 	}, result.Record[0].Attachments)
 	assert.Equal(t, []relaycommon.RequestPluginCount{{Category: "email", Count: 1}}, result.Record[0].Findings)
 
-	result = dryRunBuiltIn(t, "request-redact", map[string]any{}, userContent(pdf))
+	result = privacyIngress(t, map[string]any{}, userContent(pdf))
 	require.NotNil(t, result.Rejected)
 	assert.Equal(t, "sensitive_content", result.Rejected.Code)
 	assert.Equal(t, "email", result.Steps[0].RuleID)
 
 	body := userContent(pdf)
-	result = dryRunBuiltIn(t, "request-redact", map[string]any{"finalCheck": "off"}, body)
+	result = privacyIngress(t, map[string]any{"finalCheck": "off"}, body)
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, body, string(result.Body))
 	assert.Equal(t, []relaycommon.RequestPluginAttachment{{Kind: "document", Mime: "application/pdf", Status: "unchecked", Reason: "not_rewritable"}}, result.Record[0].Attachments)
@@ -1429,7 +1443,7 @@ func TestRequestRedactAttachments(t *testing.T) {
 // More changed texts than the host takes json.patch operations still redact
 // every one: the changes are written as replaces of the arrays that hold
 // them, with the files of those arrays kept where they were.
-func TestRequestRedactManyChanges(t *testing.T) {
+func TestConversationPrivacyManyChanges(t *testing.T) {
 	const count = 600
 	messages := func(withImage bool) (string, string) {
 		var body, want strings.Builder
@@ -1457,14 +1471,14 @@ func TestRequestRedactManyChanges(t *testing.T) {
 	}
 
 	body, want := messages(false)
-	result := dryRunBuiltIn(t, "request-redact", map[string]any{}, body)
+	result := privacyIngress(t, map[string]any{}, body)
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, want, string(result.Body))
 	assert.Equal(t, []relaycommon.RequestPluginCount{{Category: "email", Count: count + 1}}, result.Record[0].Findings)
 	assert.Equal(t, []string{"replace messages", "replace system"}, changeSummaries(result.Record[0].Changes))
 
 	body, want = messages(true)
-	result = dryRunBuiltIn(t, "request-redact", map[string]any{}, body)
+	result = privacyIngress(t, map[string]any{}, body)
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, want, string(result.Body))
 	assert.Equal(t, []relaycommon.RequestPluginCount{{Category: "email", Count: count + 2}}, result.Record[0].Findings)

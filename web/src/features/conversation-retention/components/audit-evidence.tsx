@@ -26,8 +26,13 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { sensitiveDataCategories } from '@/lib/sensitive-data'
 
-import { auditModeLabels, privacyActionLabels } from '../audit-policy'
-import type { AuditFinding, ConversationAudit } from '../types'
+import {
+  auditModeLabels,
+  privacyActionLabels,
+  privacyScopes,
+  strictestMode,
+} from '../audit-policy'
+import type { AuditFinding, ConversationAudit, ScopeException } from '../types'
 
 const deliveryLabels = {
   sent: 'Sent to upstream',
@@ -89,6 +94,39 @@ function AuditFindings(props: { findings?: AuditFinding[]; omitted?: number }) {
   )
 }
 
+function HandlingReason({ matches = [] }: { matches?: ScopeException[] }) {
+  const { t } = useTranslation()
+  return (
+    <DetailRow
+      label={t('Handling reason')}
+      value={
+        matches.length ? (
+          <div className='space-y-1'>
+            {matches.map((item) => (
+              <div key={JSON.stringify([item.scope, item.value])}>
+                {t('{{scope}} · {{value}} · {{action}}', {
+                  scope: t(privacyScopes[item.scope]),
+                  value: item.value,
+                  action: t(auditModeLabels[item.mode]),
+                })}
+              </div>
+            ))}
+            {matches.length > 1 && (
+              <p>
+                {t('The strictest matching action is {{action}}.', {
+                  action: t(auditModeLabels[strictestMode(matches, 'off')]),
+                })}
+              </p>
+            )}
+          </div>
+        ) : (
+          t('No exception applies. The site default is used.')
+        )
+      }
+    />
+  )
+}
+
 export function AuditEvidence(props: { audit: ConversationAudit }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -98,6 +136,9 @@ export function AuditEvidence(props: { audit: ConversationAudit }) {
       <DetailSection label={t('Audit evidence')}>
         <DetailRow label={t('User group')} value={group || '—'} />
         <DetailRow label={t('Mode')} value={t(auditModeLabels[mode])} />
+        {props.audit.policy_version === 2 && (
+          <HandlingReason matches={props.audit.matched_exceptions} />
+        )}
         <fieldset className='min-w-0 space-y-1 border-t pt-1'>
           <legend className='text-xs font-medium'>{t('Input')}</legend>
           {!props.audit.inspection_failed &&
@@ -139,6 +180,17 @@ export function AuditEvidence(props: { audit: ConversationAudit }) {
                 <span>{t(contentStatusLabels[attempt.content_status])}</span>
               )}
             </div>
+            {attempt.reason === 'privacy_ingress_replay_conflict' && (
+              <DetailRow
+                label={t('Reason')}
+                value={t(
+                  'An earlier change depends on the previous channel’s masked input. This attempt was not sent.'
+                )}
+              />
+            )}
+            {attempt.policy_version === 2 && (
+              <HandlingReason matches={attempt.matched_exceptions} />
+            )}
             <AuditFindings
               findings={attempt.findings}
               omitted={attempt.omitted_findings}

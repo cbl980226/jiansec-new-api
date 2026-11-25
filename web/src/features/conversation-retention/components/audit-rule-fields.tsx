@@ -39,9 +39,25 @@ export function AuditRuleFields() {
   const rules = useFieldArray({ control: form.control, name: 'policy.rules' })
   return (
     <section className='space-y-3'>
-      <p className='text-muted-foreground text-xs'>
-        {t('Add patterns for company data, such as internal report numbers.')}
-      </p>
+      <div className='mt-4 flex items-center justify-between gap-2'>
+        <h4 className='font-medium'>{t('Enterprise rules')}</h4>
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          onClick={() =>
+            rules.append({ name: '', pattern: '', category: 'custom' })
+          }
+        >
+          {t('Add rule')}
+        </Button>
+      </div>
+      {!rules.fields.length && (
+        <p className='text-muted-foreground text-xs'>
+          {t('No enterprise rules configured.')}
+        </p>
+      )}
+
       {rules.fields.map((rule, index) => (
         <div
           key={rule.id}
@@ -102,6 +118,16 @@ export function AuditRuleFields() {
               </FormItem>
             )}
           />
+          <Label className='grid gap-1 sm:col-span-2'>
+            {t('Replacement text (optional)')}
+            <Input
+              maxLength={64}
+              {...form.register(`policy.rules.${index}.replacement`, {
+                setValueAs: (value) => value || undefined,
+              })}
+              placeholder={form.watch('policy.replacement')}
+            />
+          </Label>
           <Button
             type='button'
             size='sm'
@@ -113,16 +139,6 @@ export function AuditRuleFields() {
           </Button>
         </div>
       ))}
-      <Button
-        type='button'
-        variant='outline'
-        size='sm'
-        onClick={() =>
-          rules.append({ name: '', pattern: '', category: 'custom' })
-        }
-      >
-        {t('Add rule')}
-      </Button>
     </section>
   )
 }

@@ -27,24 +27,17 @@ import { toast } from 'sonner'
 import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Combobox } from '@/components/ui/combobox'
 import { Form } from '@/components/ui/form'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SettingsForm } from '@/features/system-settings/components/settings-form-layout'
-import { getGroups } from '@/features/users/api'
 import { handleServerError } from '@/lib/handle-server-error'
-import {
-  getServerErrorSources,
-  requireServerSuccess,
-} from '@/lib/server-error-message'
+import { getServerErrorSources } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getAuditSettings, saveAuditSettings } from '../api'
 import type { AuditSettings } from '../types'
-import { AuditModeField } from './audit-mode-field'
-import { AuditRuleFields } from './audit-rule-fields'
+import { PrivacyFilterSettings } from './privacy-filter-settings'
 import { RetentionFields } from './retention-settings'
 
 export function AuditSettingsDialog(props: {
@@ -102,7 +95,7 @@ export function AuditSettingsDialog(props: {
       }}
       title={t('Audit settings')}
       description={t(
-        'Manage sensitive data auditing and conversation retention.'
+        'Choose how to handle sensitive data and how long to retain conversations.'
       )}
       trigger={
         <Button variant='outline' size='sm' className='self-start'>
@@ -110,7 +103,7 @@ export function AuditSettingsDialog(props: {
           {t('Audit settings')}
         </Button>
       }
-      contentHeight='min(20rem, 53dvh)'
+      contentHeight='auto'
       headerClassName='pr-7'
       bodyClassName='h-full'
       footerClassName='flex-row flex-wrap items-center justify-end sm:py-4'
@@ -154,7 +147,7 @@ export function AuditSettingsDialog(props: {
 }
 
 const panelClassName =
-  'min-h-0 overflow-y-auto overscroll-contain px-1 pt-5 pb-1'
+  'max-h-[max(8rem,calc(90dvh-13rem))] min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain px-1 pt-5 pb-1'
 
 function AuditSettingsForm(props: {
   formId: string
@@ -166,29 +159,29 @@ function AuditSettingsForm(props: {
   const { t } = useTranslation()
   const form = useForm<AuditSettings>({ defaultValues: props.settings })
   const [tab, setTab] = useState<string>(props.initialTab)
-  const defaultMode = form.watch('policy.default_mode')
-  const overrides = form.watch('policy.groups')
-  const [selectedGroup, setSelectedGroup] = useState<string | null>(null)
-  const groups = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
-    staleTime: 5 * 60 * 1000,
-    enabled: tab === 'groups',
-  })
-  const options = (groups.data?.data ?? [])
-    .filter((group) => !Object.hasOwn(overrides, group))
-    .map((group) => ({ value: group, label: group }))
+  const [sections, setSections] = useState<string[]>([])
   function focusField(
-    section: 'rules' | 'retention',
+    section: 'rules' | 'replacement' | 'retention',
     path: FieldPath<AuditSettings>
   ) {
-    flushSync(() => setTab(section))
+    flushSync(() => {
+      setTab(section === 'retention' ? 'retention' : 'default')
+      if (section !== 'retention') {
+        setSections((current) =>
+          current.includes(section) ? current : [...current, section]
+        )
+      }
+    })
     form.setFocus(path)
   }
 
   async function submit(values: AuditSettings) {
     try {
-      await props.onSave(values)
+      await props.onSave(
+        values.policy.version === 1
+          ? { ...values, policy: props.settings.policy }
+          : values
+      )
     } catch (error) {
       for (const source of getServerErrorSources(error)) {
         if (
@@ -238,6 +231,8 @@ function AuditSettingsForm(props: {
               'rules',
               `policy.rules.${index}.${errors.policy?.rules?.[index]?.name ? 'name' : 'pattern'}`
             )
+          } else if (errors.policy?.replacement) {
+            focusField('replacement', 'policy.replacement')
           } else if (errors.retention?.retention_days) {
             focusField('retention', 'retention.retention_days')
           } else if (errors.retention?.body_retention_days) {
@@ -253,152 +248,20 @@ function AuditSettingsForm(props: {
           >
             <TabsList
               aria-label={t('Audit settings')}
-              className='grid w-full shrink-0 grid-cols-2 group-data-horizontal/tabs:h-auto sm:grid-cols-4'
+              className='grid w-full shrink-0 grid-cols-2 group-data-horizontal/tabs:h-auto'
             >
-              <TabsTrigger
-                className='min-h-9 text-balance whitespace-normal max-sm:px-0.5 max-sm:text-xs'
-                value='default'
-              >
-                {t('Site default')}
+              <TabsTrigger className='min-h-9' value='default'>
+                {t('Privacy filtering')}
               </TabsTrigger>
-              <TabsTrigger
-                className='min-h-9 text-balance whitespace-normal max-sm:px-0.5 max-sm:text-xs'
-                value='groups'
-              >
-                {t('Group overrides')}
-              </TabsTrigger>
-              <TabsTrigger
-                className='min-h-9 text-balance whitespace-normal max-sm:px-0.5 max-sm:text-xs'
-                value='rules'
-              >
-                {t('Enterprise rules')}
-              </TabsTrigger>
-              <TabsTrigger
-                className='min-h-9 text-balance whitespace-normal max-sm:px-0.5 max-sm:text-xs'
-                value='retention'
-              >
+              <TabsTrigger className='min-h-9' value='retention'>
                 {t('Retention period')}
               </TabsTrigger>
             </TabsList>
-            <TabsContent value='default' className={panelClassName}>
-              <p className='text-muted-foreground mb-3 text-sm'>
-                {t(
-                  'Inspect user messages and tool results sent through Chat Completions.'
-                )}
-              </p>
-              <AuditModeField
-                label={t('Sensitive data audit')}
-                value={defaultMode}
-                onChange={(mode) => form.setValue('policy.default_mode', mode)}
+            <TabsContent value='default' keepMounted className={panelClassName}>
+              <PrivacyFilterSettings
+                sections={sections}
+                onSectionsChange={setSections}
               />
-              <p className='text-muted-foreground mt-2 text-sm'>
-                {
-                  {
-                    off: t(
-                      'Skip sensitive data detection and continue retaining conversations.'
-                    ),
-                    audit: t('Record matches and let the request continue.'),
-                    replace: t(
-                      'Replace matched values before forwarding the request.'
-                    ),
-                    block: t(
-                      'Block requests that contain a match before they reach the model.'
-                    ),
-                  }[defaultMode]
-                }
-              </p>
-              <section className='mt-5 space-y-2 border-t pt-4'>
-                <h3 className='text-sm font-medium'>{t('Built-in types')}</h3>
-                <ul className='flex flex-wrap gap-1.5'>
-                  {[
-                    t('Labeled passwords'),
-                    t('API key'),
-                    'IPv4 / IPv6',
-                    t('Email address'),
-                    t('Phone number'),
-                    t('ID card number'),
-                    t('Bank card number'),
-                  ].map((label) => (
-                    <li key={label}>
-                      <Badge variant='secondary'>{label}</Badge>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            </TabsContent>
-            <TabsContent value='groups' className={panelClassName}>
-              <p className='text-muted-foreground text-xs'>
-                {t('Groups without an override use the site default.')}
-              </p>
-              <div className='mt-3 space-y-3'>
-                {Object.entries(overrides).map(([group, mode]) => (
-                  <div
-                    key={group}
-                    className='flex flex-wrap items-end justify-between gap-2 rounded-md border p-3'
-                  >
-                    <AuditModeField
-                      label={group}
-                      value={mode}
-                      onChange={(next) =>
-                        form.setValue('policy.groups', {
-                          ...overrides,
-                          [group]: next,
-                        })
-                      }
-                    />
-                    <Button
-                      type='button'
-                      size='sm'
-                      variant='ghost'
-                      aria-label={t('Remove {{name}}', { name: group })}
-                      onClick={() => {
-                        const next = { ...overrides }
-                        delete next[group]
-                        form.setValue('policy.groups', next)
-                      }}
-                    >
-                      {t('Remove')}
-                    </Button>
-                  </div>
-                ))}
-                {groups.isError ? (
-                  <ErrorState
-                    title={t('Failed to load groups')}
-                    onRetry={() => void groups.refetch()}
-                  />
-                ) : (
-                  <div className='flex flex-wrap items-center gap-2'>
-                    <Combobox
-                      options={options}
-                      value={selectedGroup}
-                      onValueChange={setSelectedGroup}
-                      placeholder={t('Select a group')}
-                      aria-label={t('User group')}
-                      className='min-w-36'
-                      disabled={groups.isPending || options.length === 0}
-                    />
-                    <Button
-                      type='button'
-                      variant='outline'
-                      size='sm'
-                      disabled={!selectedGroup}
-                      onClick={() => {
-                        if (!selectedGroup) return
-                        form.setValue('policy.groups', {
-                          ...overrides,
-                          [selectedGroup]: defaultMode,
-                        })
-                        setSelectedGroup(null)
-                      }}
-                    >
-                      {t('Add group')}
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </TabsContent>
-            <TabsContent value='rules' keepMounted className={panelClassName}>
-              <AuditRuleFields />
             </TabsContent>
             <TabsContent
               value='retention'

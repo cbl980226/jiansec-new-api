@@ -16,7 +16,9 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	audittypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -38,12 +40,7 @@ const (
 // decodes again. The plan stays on c for the later stages, the reply check
 // and the report.
 func SocketIngress(c *gin.Context, format types.RelayFormat) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
-	if plan == nil {
-		return false, nil, nil, nil
-	}
-	plan.socket = true
-	return plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	return startIngress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel), false, true)
 }
 
 // SocketResponse is the reply check and the report capture of one response
@@ -162,9 +159,17 @@ func (s *SocketResponse) Stopped() *types.NewAPIError {
 // instances run on the session's events once the session knows its channel
 // (NewRealtime).
 func StartRealtime(c *gin.Context) {
-	if plan := NewPlan(); plan != nil {
-		c.Set(planContextKey, plan)
+	policy := operation_setting.GetConversationAuditPolicy()
+	plan := planForPolicy(policy)
+	inspection := newConversationInspection(policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), common.GetContextKeyString(c, constant.ContextKeyOriginalModel), common.GetContextKeyInt(c, constant.ContextKeyChannelId), types.RelayFormatOpenAIRealtime)
+	if plan == nil {
+		if inspection == nil {
+			return
+		}
+		plan = &Plan{}
 	}
+	plan.realtimeInspection = inspection
+	c.Set(planContextKey, plan)
 }
 
 // Realtime runs the request plugins of one Realtime session: the ingress
@@ -172,6 +177,7 @@ func StartRealtime(c *gin.Context) {
 // response, and a report per response. The client reader calls ClientEvent
 // and the upstream reader ServerEvent, at the same time.
 type Realtime struct {
+	observe  func(string, *audittypes.ConversationAudit)
 	c        *gin.Context
 	ctx      context.Context
 	plan     *Plan
@@ -225,13 +231,21 @@ func (response *realtimeResponse) stopped() *types.NewAPIError {
 // channel. toClient and toTarget write one event to the client and to the
 // upstream. It returns nil when no instance runs at ingress, checks the
 // reply or may report: the session then relays its events untouched.
-func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget func([]byte)) *Realtime {
+func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget func([]byte), observers ...func(string, *audittypes.ConversationAudit)) *Realtime {
 	plan := planOf(c)
 	if plan == nil || info == nil {
 		return nil
 	}
 	call := attemptCall(c, info)
+	if plan.policy != nil && info.ChannelMeta != nil {
+		plan.realtimeInspection = newConversationInspection(plan.policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), call.Group, call.Model, info.ChannelId, types.RelayFormatOpenAIRealtime)
+		plan.inspection = plan.realtimeInspection
+	}
 	r := &Realtime{c: c, ctx: c.Request.Context(), plan: plan, request: c.GetString(common.RequestIdKey), toClient: toClient, toTarget: toTarget, responses: map[string]*realtimeResponse{}}
+	if len(observers) > 0 {
+		r.observe = observers[0]
+	}
+	plan.privacyProtocol = string(types.RelayFormatOpenAIRealtime)
 	r.ingress = plan.scope(StageIngress, call.Group, call.Model, call.channelType(), call.Bound)
 	if plan.replies {
 		r.reply = plan.scope(StageReply, call.Group, call.Model, call.channelType(), call.Bound)
@@ -241,7 +255,7 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 			r.reports = append(r.reports, reportTarget{plugin: plan.plugins[instance.Plugin], instance: instance})
 		}
 	}
-	if len(r.ingress) == 0 && len(r.reply) == 0 && len(r.reports) == 0 {
+	if len(r.ingress) == 0 && len(r.reply) == 0 && len(r.reports) == 0 && plan.realtimeInspection == nil {
 		return nil
 	}
 	call.Format = string(types.RelayFormatOpenAIRealtime)
@@ -257,7 +271,7 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 // event they rejected, which the client got an error event for. Any other
 // event passes as it is, unread.
 func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte, dropped bool) {
-	if len(r.ingress) == 0 {
+	if len(r.ingress) == 0 && r.plan.realtimeInspection == nil {
 		return nil, false
 	}
 	var members [][2]string
@@ -283,7 +297,49 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 	}
 	call := r.call
 	call.Stage, call.Format, call.Body = StageIngress, string(types.RelayFormatOpenAIResponses), view
-	outcome := r.plan.Run(r.ctx, call)
+	var audit *audittypes.ConversationAudit
+	outcome := Outcome{Body: view}
+	if inspection := r.plan.realtimeInspection; inspection != nil && inspection.Mode != "off" {
+		audit = &audittypes.ConversationAudit{Protocol: r.call.Format, Mode: inspection.Mode, Group: inspection.Group, MatchedExceptions: inspection.MatchedExceptions, PolicyVersion: inspection.PolicyVersion}
+		event := *inspection
+		event.ConversationAudit = audit
+		body, immutable, err := event.scanBody(r.ctx, view, nil, &r.plan.media, false, nil)
+		switch {
+		case err != nil:
+			audit.InspectionFailed = true
+			if audit.Mode != "audit" {
+				outcome.Failed = &Failure{Class: "inspection_failed"}
+			}
+		case immutable || audit.Mode == "block" && len(audit.Findings) > 0:
+			markConversationFindings(audit.Findings, "blocked")
+			outcome.Rejected = &Rejection{Code: "sensitive_content"}
+		case audit.Mode == "replace" && !bytes.Equal(view, body):
+			if event.options == nil {
+				markConversationFindings(audit.Findings, "replaced")
+			}
+			call.Body = body
+		}
+	}
+	if outcome.Failed == nil && outcome.Rejected == nil {
+		outcome = r.plan.runAudited(r.ctx, call, &audit)
+	}
+	// A later ingress processor may have changed the event after the original
+	// inspection. Check the exact view about to be written back to the socket.
+	if policy := r.plan.realtimeInspection; audit != nil && policy != nil && policy.options != nil && policy.checkBeforeSend() && outcome.Rejected == nil && outcome.Failed == nil {
+		event := *policy
+		event.ConversationAudit = audit
+		event.replacedInput = !bytes.Equal(call.Body, view)
+		attempt := event.attempt("unknown", "unchecked")
+		if r.call.Channel != nil {
+			attempt.ChannelID = r.call.Channel.ID
+		}
+		checked, decision := event.checkFinal(r.ctx, outcome.Body, nil, true, &r.plan.media, &attempt)
+		event.recordFinalFindings(attempt)
+		outcome.Body, outcome.Rejected, outcome.Failed = checked, decision.Rejected, decision.Failed
+	}
+	if r.observe != nil && audit != nil && (audit.InspectionFailed || audit.HasFindings()) {
+		r.observe("", audit)
+	}
 	r.add(auditSteps(outcome), outcome.Record)
 	apiErr := settle(r.c, outcome)
 	if apiErr == nil && !bytes.Equal(outcome.Body, view) {
@@ -397,6 +453,9 @@ func (r *Realtime) audioUnchecked() {
 	steps := make([]relaycommon.RequestPluginStep, 0, len(r.ingress))
 	record := make([]relaycommon.RequestPluginRecord, 0, len(r.ingress))
 	for _, instance := range r.ingress {
+		if instance.Plugin == privacyProcessor {
+			continue
+		}
 		step := relaycommon.RequestPluginStep{Instance: instance.ID, Name: instance.Name, Plugin: instance.Plugin, Stage: StageIngress, Action: "unchecked"}
 		entry := relaycommon.RequestPluginRecord{Plugin: instance.Plugin, Name: map[string]string{"en": instance.Plugin}, Stage: StageIngress, Unchecked: true, Audio: true}
 		if plugin := r.plan.plugins[instance.Plugin]; plugin != nil {
@@ -512,6 +571,17 @@ func (r *Realtime) start(id string) *realtimeResponse {
 	if len(r.reply) > 0 {
 		check := newReplyCheck(r.ctx, r.plan, r.reply)
 		check.call, check.stream = r.call, true
+		check.onPrivacyMask = func(action string, findings []relaycommon.RequestPluginFinding) {
+			if r.observe == nil {
+				return
+			}
+			var audit *audittypes.ConversationAudit
+			if i := r.plan.inspection; i != nil && i.options != nil {
+				audit = &audittypes.ConversationAudit{PolicyVersion: i.PolicyVersion, Mode: i.Mode, Group: i.Group, Protocol: r.call.Format, MatchedExceptions: i.MatchedExceptions}
+			}
+			observePrivacy(&audit, r.call.Format, r.call.Group, StageReply, action, findings)
+			r.observe(id, audit)
+		}
 		response.writer = &replyWriter{c: r.c, format: types.RelayFormatOpenAIRealtime, check: check, mode: replyStream, recordAt: -1,
 			socket: func(message []byte) { response.out(r, message) }}
 	}

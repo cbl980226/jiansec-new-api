@@ -12,10 +12,6 @@ import (
 //go:embed tasks
 var taskPlugins embed.FS
 
-// The conversation policy uses the shipped detector, independently of which
-// request-processing plugin instances an administrator installs or enables.
-var conversationDetector *jsplugin.Engine
-
 func init() {
 	entries, err := fs.ReadDir(taskPlugins, "tasks")
 	if err != nil {
@@ -30,12 +26,9 @@ func init() {
 		if sourceErr != nil {
 			panic(fmt.Sprintf("read embedded task plugin %s: %v", key, sourceErr))
 		}
-		plugin, registerErr := jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: key})
+		_, registerErr := jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: key})
 		if registerErr != nil {
 			panic(fmt.Sprintf("register embedded task plugin %s: %v", key, registerErr))
-		}
-		if key == "request-redact" {
-			conversationDetector = plugin.Engine
 		}
 		if mediaType, data, ok := Icon(key); ok {
 			if iconErr := jsplugin.ValidateIconImage(mediaType, data); iconErr != nil {

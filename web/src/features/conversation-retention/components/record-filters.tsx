@@ -125,9 +125,10 @@ export function RecordFilters<T extends ConversationSummary>(props: {
           aria-label={t('Policy mode')}
           placeholder={t('Policy mode')}
           className='h-8 min-w-0 text-sm'
-          options={Object.entries(auditModeLabels)
-            .filter(([key]) => key !== 'off')
-            .map(([value, label]) => ({ value, label: t(label) }))}
+          options={Object.entries(auditModeLabels).map(([value, label]) => ({
+            value,
+            label: t(label),
+          }))}
           value={props.filters.mode ?? ''}
           onValueChange={(value) =>
             props.onChange({ mode: value || undefined })
