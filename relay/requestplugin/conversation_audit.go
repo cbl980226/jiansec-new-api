@@ -214,7 +214,7 @@ func newConversationInspection(policy *operation_setting.ConversationAuditPolicy
 		}
 		options = &conversationprivacy.Options{Categories: policy.Categories, Replacement: policy.Replacement}
 	}
-	if mode == "off" && (options == nil || !policy.MaskReplies && len(policy.Exceptions) == 0) {
+	if mode == "off" && (options == nil || len(policy.Exceptions) == 0) {
 		return nil
 	}
 	audit := &types.ConversationAudit{

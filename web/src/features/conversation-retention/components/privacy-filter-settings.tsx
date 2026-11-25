@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useId } from 'react'
 import { useFormContext } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -27,7 +26,6 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
-import { Switch } from '@/components/ui/switch'
 import { SettingsAccordion } from '@/features/system-settings/components/settings-accordion'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -44,7 +42,6 @@ export function PrivacyFilterSettings(props: {
   onSectionsChange: (sections: string[]) => void
 }) {
   const { t, i18n } = useTranslation()
-  const id = useId()
   const form = useFormContext<AuditSettings>()
   const policy = form.watch('policy')
   const allBuiltins = Object.keys(builtInTypes)
@@ -77,7 +74,6 @@ export function PrivacyFilterSettings(props: {
                 rules,
                 replacement,
                 final_check,
-                mask_replies,
                 exceptions,
               } = policy
               form.setValue('policy', {
@@ -87,7 +83,6 @@ export function PrivacyFilterSettings(props: {
                 rules,
                 replacement,
                 final_check,
-                mask_replies,
                 exceptions,
               })
             }}
@@ -99,7 +94,9 @@ export function PrivacyFilterSettings(props: {
       <fieldset disabled={legacy} className='min-w-0'>
         <div className='flex flex-wrap items-start justify-between gap-x-3 gap-y-2 pb-4'>
           <div className='min-w-44 flex-1'>
-            <h3 className='text-sm font-medium'>{t('Sensitive data handling')}</h3>
+            <h3 className='text-sm font-medium'>
+              {t('Sensitive data handling')}
+            </h3>
             <p className='text-muted-foreground mt-1 text-xs leading-relaxed'>
               {
                 {
@@ -123,23 +120,6 @@ export function PrivacyFilterSettings(props: {
             label={t('Sensitive data handling')}
             value={policy.default_mode}
             onChange={(mode) => form.setValue('policy.default_mode', mode)}
-          />
-        </div>
-        <div className='flex items-center justify-between gap-3 border-b py-3'>
-          <div>
-            <Label htmlFor={id}>
-              {t('Mask sensitive data in model replies')}
-            </Label>
-            <p className='text-muted-foreground mt-1 text-xs leading-relaxed'>
-              {t('Use the same detection rules for text returned to users.')}
-            </p>
-          </div>
-          <Switch
-            id={id}
-            checked={policy.mask_replies}
-            onCheckedChange={(enabled) =>
-              form.setValue('policy.mask_replies', enabled)
-            }
           />
         </div>
         <Accordion

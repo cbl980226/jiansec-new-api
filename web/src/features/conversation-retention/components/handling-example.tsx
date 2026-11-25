@@ -53,7 +53,7 @@ export function HandlingExample({ policy }: { policy: AuditPolicy }) {
     phonePattern.test(policy.replacement)
   const blocked = detected && (mode === 'block' || failedCheck)
   // This local example exercises the built-in phone rule. Other enabled
-  // rules can also match a replacement or change a reply.
+  // rules can also match a replacement.
   const partialExample =
     policy.rules.length > 0 ||
     (detected &&
@@ -125,18 +125,6 @@ export function HandlingExample({ policy }: { policy: AuditPolicy }) {
             {forwarded}
           </dd>
         </div>
-        {policy.mask_replies && !blocked && !partialExample && (
-          <div>
-            <dt className='text-muted-foreground text-xs'>
-              {t('Returned to the user')}
-            </dt>
-            <dd aria-label={t('Returned to the user')}>
-              {t('Please contact {{value}}', {
-                value: detected ? '***' : phone,
-              })}
-            </dd>
-          </div>
-        )}
       </dl>
       {failedCheck && <p>{t('Outbound content contains sensitive data')}</p>}
       {!detected ? (

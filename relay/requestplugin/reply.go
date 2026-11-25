@@ -19,7 +19,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -137,9 +136,6 @@ type replyTarget struct {
 	detail    string
 	rejected  string
 	unchecked bool
-	// Separators after which the built-in detector can finish a match. With
-	// enterprise regexes only the end of an output is a safe boundary.
-	privacySeparators string
 }
 
 // replyOutput is one answer of a reply: the upstream text the instances have
@@ -209,66 +205,21 @@ type replyStop struct {
 // replyCheck runs the reply hooks of one answer in pipeline order: each
 // instance reads what the previous one released.
 type replyCheck struct {
-	// Pending detector text across all outputs and the configured stream budget, in bytes.
-	privacyHeld   int
-	privacyLimit  int
-	inspection    *conversationInspection
-	onPrivacyMask func(string, []relaycommon.RequestPluginFinding)
-	ctx           context.Context
-	call          Call
-	stream        bool
-	targets       []*replyTarget
-	outputs       map[int]*replyOutput
-	order         []int
+	ctx     context.Context
+	call    Call
+	stream  bool
+	targets []*replyTarget
+	outputs map[int]*replyOutput
+	order   []int
 	// parts numbers the Responses output parts by output and content index.
 	parts map[[2]int]int
 	stop  *replyStop
 }
 
 func newReplyCheck(ctx context.Context, plan *Plan, instances []*request_plugin_setting.Instance) *replyCheck {
-	check := &replyCheck{inspection: plan.inspection, ctx: ctx, outputs: map[int]*replyOutput{}, parts: map[[2]int]int{}}
-	check.onPrivacyMask = func(action string, findings []relaycommon.RequestPluginFinding) {
-		observePrivacy(&plan.privacyAudit, plan.privacyProtocol, check.call.Group, StageReply, action, findings)
-	}
+	check := &replyCheck{ctx: ctx, outputs: map[int]*replyOutput{}, parts: map[[2]int]int{}}
 	for _, instance := range instances {
-		target := &replyTarget{instance: instance, plugin: plan.plugins[instance.Plugin]}
-		if instance.Plugin == privacyProcessor {
-			categories := []string{}
-			hasRules, marker := false, ""
-			if i := check.inspection; i != nil && i.options != nil {
-				categories, hasRules, marker = i.options.Categories, len(i.rules) > 0, i.options.Replacement
-			} else {
-				// Legacy scopes retain the normalized configuration of their own detector.
-				for _, value := range gjson.GetBytes(instance.Config, "categories").Array() {
-					categories = append(categories, value.Str)
-				}
-				if !gjson.GetBytes(instance.Config, "categories").Exists() {
-					categories = []string{"password"}
-				}
-				hasRules = len(gjson.GetBytes(instance.Config, "rules").Array()) > 0
-				marker = gjson.GetBytes(instance.Config, "replacement").Str
-			}
-			if !hasRules && len(categories) == 0 {
-				continue
-			}
-			check.privacyLimit = constant.StreamScannerMaxBufferMB << 20
-			if check.privacyLimit <= 0 {
-				check.privacyLimit = 128 << 20
-			}
-			switch {
-			case hasRules || strings.ContainsAny(marker, "\r\n"):
-				// A JS regex or an explicit multiline marker can span any delimiter.
-			case slices.Contains(categories, "password"):
-				target.privacySeparators = "\r\n"
-			default:
-				// These characters are outside all built-in token and IP shapes.
-				target.privacySeparators = "\r\n,;!?()[]{}<>\"，。；！？、"
-				if !slices.Contains(categories, "phone") && !slices.Contains(categories, "bank_card") && !slices.Contains(categories, "api_key") {
-					target.privacySeparators += " \t"
-				}
-			}
-		}
-		check.targets = append(check.targets, target)
+		check.targets = append(check.targets, &replyTarget{instance: instance, plugin: plan.plugins[instance.Plugin]})
 	}
 	return check
 }
@@ -314,44 +265,6 @@ func (r *replyCheck) markUnchecked() {
 	}
 }
 
-// privacyPrefix returns a prefix whose masking cannot change with later text.
-// Only search newly appended bytes; a long unfinished identifier or regex
-// otherwise repeatedly copies and scans the same unconfirmed prefix.
-func (t *replyTarget) privacyPrefix(text string, addedAt int) int {
-	if t.privacySeparators == "" {
-		return 0
-	}
-	for end := len(text); end > addedAt; {
-		at := strings.LastIndexAny(text[addedAt:end], t.privacySeparators)
-		if at < 0 {
-			break
-		}
-		at += addedAt
-		if t.privacySeparators != "\r\n" {
-			_, size := utf8.DecodeRuneInString(text[at:])
-			return at + size
-		}
-		// Password values cannot span a newline. Its JSON scalar check can
-		// look across trailing whitespace, so finish a line only after
-		// punctuation that cannot terminate a number, true, false or null.
-		last, _ := utf8.DecodeLastRuneInString(text[:at])
-		if strings.ContainsRune(".!?;,:)}]\"'。！？；，、", last) {
-			return at + 1
-		}
-		end = at
-	}
-	return 0
-}
-
-const privacyBufferLimitError = "sensitive data inspection exceeded the stream buffer limit"
-
-func (r *replyCheck) failPrivacy(detail string) {
-	r.stop = &replyStop{failed: true, class: jsplugin.TransformErrorFailed, code: string(types.ErrorCodeRequestPluginFailed), instance: privacyProcessor, detail: detail}
-	if r.inspection != nil {
-		r.inspection.InspectionFailed = true
-	}
-}
-
 // run passes the unread text of batch through the instances in order and
 // adds what the last one released to each output's out. An ended output's
 // call is final. It returns false when an instance stopped the answer.
@@ -375,31 +288,10 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 			if inputs[i] == "" && !output.ended {
 				continue
 			}
-			previous := held.Len()
-			privacy := r.stream && target.instance.Plugin == privacyProcessor
-			if privacy && len(inputs[i]) > r.privacyLimit-r.privacyHeld {
-				r.failPrivacy(privacyBufferLimitError)
-				return false
-			}
 			held.WriteString(inputs[i])
 			text := held.String()
 			inputs[i] = ""
-			if privacy {
-				r.privacyHeld += len(text) - previous
-				cut := len(text)
-				if !output.ended {
-					cut = target.privacyPrefix(text, previous)
-				}
-				if cut == 0 && !output.ended {
-					continue
-				}
-				r.privacyHeld -= cut
-				held.Reset()
-				held.WriteString(text[cut:])
-				text = text[:cut]
-			} else {
-				held.Reset()
-			}
+			held.Reset()
 			outputs = append(outputs, jsplugin.ReplyOutput{Index: output.index, Text: text, Offset: output.offset[position], Final: output.ended})
 			members = append(members, i)
 		}
@@ -431,25 +323,14 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 				release.Hold = 0
 			}
 			released, held, units, applied := releaseReply(outputs[k], release)
-			evidence := applied
-			if target.instance.Plugin == privacyProcessor {
-				// Overlapping rules share one visible mask but each rule matched.
-				// Held text is accounted for only when the stream releases it.
-				evidence = nil
-				for _, mask := range result.Masks {
-					if mask.Index == outputs[k].Index && mask.End <= units {
-						evidence = append(evidence, mask)
-					}
+			for _, mask := range applied {
+				if mask.Category != "" {
+					target.addFinding(jsplugin.TransformFinding{Rule: mask.Category, Category: mask.Category, Count: 1})
 				}
 			}
 			if batch[i].readonly && len(applied) > 0 {
 				// The audio of a transcript already went out, so a mask on it
 				// stops the answer.
-				for _, mask := range evidence {
-					if mask.Category != "" {
-						r.recordMask(target, mask, "blocked")
-					}
-				}
 				target.action, target.rejected = "stop", replyTranscriptMasked
 				stop := &replyStop{instance: target.instance.ID, code: replyTranscriptMasked, text: map[int]string{}}
 				for _, output := range outputs {
@@ -466,11 +347,6 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 			inputs[i] = released
 			batch[i].offset[position] += units
 			target.masked += len(applied)
-			for _, mask := range evidence {
-				if mask.Category != "" {
-					r.recordMask(target, mask, "replaced")
-				}
-			}
 		}
 	}
 	for i, output := range batch {
@@ -478,20 +354,6 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 		output.closed = output.closed || output.ended
 	}
 	return true
-}
-
-func (r *replyCheck) recordMask(target *replyTarget, mask jsplugin.ReplyMask, action string) {
-	rule := mask.Category
-	if mask.Rule != "" {
-		rule = mask.Rule
-	}
-	if target.instance.Plugin == privacyProcessor {
-		if r.onPrivacyMask != nil {
-			r.onPrivacyMask(action, []relaycommon.RequestPluginFinding{{Rule: rule, Category: mask.Category, Count: 1}})
-		}
-		return
-	}
-	target.addFinding(jsplugin.TransformFinding{Rule: rule, Category: mask.Category, Count: 1})
 }
 
 // passed reports an answer every instance let pass: no hook is called for
@@ -543,13 +405,7 @@ func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOut
 	}
 	ctx := jsplugin.WithFetcher(r.ctx, service.RequestPluginFetcher(target.plugin, target.instance.Config))
 	started := time.Now()
-	var result jsplugin.ReplyResult
-	var err error
-	if i := r.inspection; i != nil && i.options != nil && target.instance.Plugin == privacyProcessor {
-		result, err = conversationprivacy.InspectReply(ctx, i.options, i.rules, r.stream, outputs)
-	} else {
-		result, err = target.plugin.CallReply(ctx, tctx, r.stream, outputs)
-	}
+	result, err := target.plugin.CallReply(ctx, tctx, r.stream, outputs)
 	target.duration += time.Since(started)
 	if err != nil {
 		target.action, target.errClass = "fail", jsplugin.TransformErrorFailed
@@ -598,7 +454,7 @@ func (t *replyTarget) addFinding(finding jsplugin.TransformFinding) {
 func (r *replyCheck) steps() []Step {
 	var steps []Step
 	for _, target := range r.targets {
-		if target.action == "" || target.instance.Plugin == privacyProcessor {
+		if target.action == "" {
 			continue
 		}
 		steps = append(steps, Step{RequestPluginStep: relaycommon.RequestPluginStep{
@@ -622,9 +478,6 @@ func (r *replyCheck) steps() []Step {
 func (r *replyCheck) record() []relaycommon.RequestPluginRecord {
 	var record []relaycommon.RequestPluginRecord
 	for _, target := range r.targets {
-		if target.instance.Plugin == privacyProcessor {
-			continue
-		}
 		entry := relaycommon.RequestPluginRecord{Plugin: target.instance.Plugin, Name: pluginName(target.plugin.Meta), Stage: StageReply, Masked: target.masked, Unchecked: target.unchecked}
 		for _, finding := range target.findings {
 			index := slices.IndexFunc(entry.Findings, func(count relaycommon.RequestPluginCount) bool { return count.Category == finding.Category })
@@ -940,10 +793,9 @@ type replyWriter struct {
 	// status is the status the handler set and the writer has not passed on.
 	status int
 	// buffer is the answer so far, or the unfinished event of a stream.
-	buffer     []byte
-	queue      []*replyEvent
-	queueBytes int
-	stopped    bool
+	buffer  []byte
+	queue   []*replyEvent
+	stopped bool
 	// socket is set on a WebSocket, where each event is one message: it
 	// sends one to the client. info is then nil when the session keeps the
 	// steps and the record itself.
@@ -1007,10 +859,6 @@ func (w *replyWriter) Write(data []byte) (int, error) {
 	case replyStream:
 		w.buffer = append(w.buffer, data...)
 		w.events()
-		if w.check.privacyLimit > 0 && len(w.buffer) > w.check.privacyLimit {
-			w.check.failPrivacy(privacyBufferLimitError)
-			w.stopStream()
-		}
 		return len(data), nil
 	case replyWhole:
 		w.buffer = append(w.buffer, data...)
@@ -1104,12 +952,7 @@ func (w *replyWriter) finishWhole() {
 	w.buffer, w.mode = nil, replyPassing
 	status := cmp.Or(w.status, http.StatusOK)
 	w.status = 0
-	var answer []byte
-	if w.check.privacyLimit > 0 && len(body) > 0 && !gjson.ValidBytes(body) {
-		w.check.failPrivacy("invalid JSON response")
-	} else {
-		answer = w.check.whole(w.format, body)
-	}
+	answer := w.check.whole(w.format, body)
 	w.sync()
 	if w.check.stop != nil {
 		w.stopped = true
@@ -1177,13 +1020,13 @@ func (w *replyWriter) events() {
 		}
 		block := bytes.Clone(w.buffer[:end+size])
 		w.buffer = w.buffer[end+size:]
-		w.event(block, false)
+		w.event(block)
 	}
 }
 
 // event takes one stream event: its text goes to the instances, and the event
 // waits in order until they released it.
-func (w *replyWriter) event(block []byte, atEOF bool) {
+func (w *replyWriter) event(block []byte) {
 	event := &replyEvent{raw: block}
 	var data []string
 	for line := range strings.SplitSeq(strings.TrimRight(string(block), "\r\n"), "\n") {
@@ -1201,10 +1044,6 @@ func (w *replyWriter) event(block []byte, atEOF bool) {
 		}
 		event.lines = append(event.lines, line)
 	}
-	if atEOF && len(data) == 0 {
-		// An unfinished SSE field contains no complete model event.
-		return
-	}
 	// A comment or a ping carries nothing to keep in order. An empty line in
 	// lines stands for the data lines.
 	if data == nil && !slices.ContainsFunc(event.lines, func(line string) bool { return !strings.HasPrefix(line, ":") }) {
@@ -1214,13 +1053,6 @@ func (w *replyWriter) event(block []byte, atEOF bool) {
 	payload := strings.Join(data, "\n")
 	endAll := payload == "[DONE]"
 	isJSON := gjson.Valid(payload)
-	if w.check.privacyLimit > 0 && !endAll && len(data) > 0 && !isJSON {
-		// Neither full nor EOF-terminated malformed data can be inspected.
-		if w.check.inspection != nil {
-			w.check.inspection.InspectionFailed = true
-		}
-		return
-	}
 	var ends []*replyOutput
 	if !endAll && isJSON {
 		parsed := gjson.Parse(payload)
@@ -1244,15 +1076,13 @@ func (w *replyWriter) message(payload []byte) {
 	w.take(event, ends, endAll)
 }
 
-// take passes one event through the checks before emitting it. A read-only
-// transcript that the privacy policy handles must wait until its text is safe;
-// a match on audio already delivered stops the answer.
+// take passes one event through the checks before emitting it.
 func (w *replyWriter) take(event *replyEvent, ends []*replyOutput, endAll bool) {
 	fields := event.fields[:0]
 	for _, field := range event.fields {
 		w.check.add(field.output, field.text)
 		field.upTo = field.output.received
-		if !field.output.readonly || w.check.privacyLimit > 0 {
+		if !field.output.readonly {
 			fields = append(fields, field)
 		}
 	}
@@ -1297,13 +1127,7 @@ func (w *replyWriter) take(event *replyEvent, ends []*replyOutput, endAll bool) 
 		}
 	}
 	w.queue = append(w.queue, event)
-	w.queueBytes += len(event.raw)
 	w.drain(false)
-	if w.check.privacyLimit > 0 && w.queueBytes > w.check.privacyLimit {
-		w.check.failPrivacy(privacyBufferLimitError)
-		w.stopStream()
-		return
-	}
 	if w.check.passed() && !w.check.masked() {
 		w.passThrough()
 	}
@@ -1459,9 +1283,6 @@ func (r *replyCheck) realtimeFields(data gjson.Result) (fields, full []replyFiel
 		fields = append(fields, replyField{output: output, path: "delta", text: data.Get("delta").Str, present: true})
 	case "response.audio_transcript.delta", "response.output_audio_transcript.delta":
 		output := part(true)
-		if r.privacyLimit > 0 {
-			output.deltas, output.deltaName = true, name
-		}
 		fields = append(fields, replyField{output: output, path: "delta", text: data.Get("delta").Str, present: true})
 	case "response.text.done", "response.output_text.done":
 		full = append(full, replyField{output: part(false), path: "text", text: data.Get("text").Str, present: true})
@@ -1567,7 +1388,6 @@ func (w *replyWriter) drain(all bool) {
 		if !all && !w.ready(event) {
 			return
 		}
-		w.queueBytes -= len(event.raw)
 		w.queue = w.queue[1:]
 		w.emit(event)
 	}
@@ -1699,16 +1519,6 @@ func (w *replyWriter) sync() {
 // endStream ends the outputs of a stream: the instances read the rest of the
 // text, and every event waiting goes out.
 func (w *replyWriter) endStream() {
-	if len(w.buffer) > 0 && w.check.privacyLimit > 0 {
-		// Process a complete last JSON event even if the upstream omitted its
-		// blank line. Remove it from the input buffer before entering take.
-		tail := bytes.TrimRight(w.buffer, "\r\n")
-		w.buffer = nil
-		w.event(append(tail, '\n', '\n'), true)
-		if w.stopped {
-			return
-		}
-	}
 	var batch []*replyOutput
 	for _, index := range w.check.order {
 		output := w.check.outputs[index]
@@ -1722,10 +1532,6 @@ func (w *replyWriter) endStream() {
 		return
 	}
 	w.drain(true)
-	if w.check.privacyLimit > 0 {
-		// EOF may be the only indication that held text is ready to inspect.
-		w.releaseOut()
-	}
 	if len(w.buffer) > 0 {
 		w.out(w.buffer)
 		w.buffer = nil

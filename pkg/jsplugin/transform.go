@@ -108,7 +108,7 @@ func decodeTransformScope(value any) (*TransformScope, error) {
 }
 
 // CompileTextProcessor prepares a gateway-owned module for the same validated
-// request, attachment and reply operations as other transforms. It does not
+// request and attachment operations as other transforms. It does not
 // register a factory or consult the plugin registry.
 func CompileTextProcessor(source, name string) (*LoadedPlugin, error) {
 	engine, err := Compile(source, Options{Key: name})
@@ -125,7 +125,7 @@ func CompileTextProcessor(source, name string) (*LoadedPlugin, error) {
 	}
 	return &LoadedPlugin{Engine: engine, builtinTextProcessor: true, Meta: Meta{
 		Key: name, Name: name, ConfigSchema: schema,
-		transformHooks: []string{"ingress", "egress", ReplyHook},
+		transformHooks: []string{"ingress", "egress"},
 	}}, nil
 }
 
@@ -543,7 +543,6 @@ type ReplyOutput struct {
 
 // ReplyMask is a span of one output's Text to replace, in UTF-16 code units.
 type ReplyMask struct {
-	Rule     string `json:"-"` // internal audit rule, when the gateway masks a reply
 	Index    int
 	Start    int
 	End      int
@@ -566,19 +565,6 @@ type ReplyResult struct {
 // text. utils.fetch uses the Fetcher of ctx. Every error is a
 // *TransformError.
 func (p *LoadedPlugin) CallReply(ctx context.Context, tctx TransformContext, stream bool, outputs []ReplyOutput) (ReplyResult, error) {
-	return p.callReply(ctx, tctx, stream, outputs, ReplyHook, nil)
-}
-
-// CallTextInspectionReply runs the embedded privacy detector through the same
-// UTF-16 range validation and buffering limits as other reply checks.
-func (p *LoadedPlugin) CallTextInspectionReply(ctx context.Context, stream bool, outputs []ReplyOutput, options, rules, validateIP any) (ReplyResult, error) {
-	if !p.builtinTextProcessor {
-		return ReplyResult{}, fmt.Errorf("reply inspection requires a built-in processor")
-	}
-	return p.callReply(ctx, TransformContext{}, stream, outputs, "inspectReply", []any{options, rules, validateIP})
-}
-
-func (p *LoadedPlugin) callReply(ctx context.Context, tctx TransformContext, stream bool, outputs []ReplyOutput, hook string, args []any) (ReplyResult, error) {
 	failure := &TransformError{Plugin: p.Meta.Key, Hook: ReplyHook, Class: TransformErrorFailed}
 	if !slices.Contains(p.Meta.transformHooks, ReplyHook) {
 		failure.reason = "the plugin does not export it"
@@ -593,16 +579,13 @@ func (p *LoadedPlugin) callReply(ctx context.Context, tctx TransformContext, str
 	}
 	tctx.keywordFields = p.Meta.ConfigSchema.KeywordFields()
 	callCtx := context.WithValue(ctx, transformContextKey{}, &tctx)
-	if hook == ReplyHook {
-		args = []any{p.transformHookContext(&tctx)}
-	}
-	args = append(args, map[string]any{"stream": stream, "outputs": items})
-	result, _, err := p.Engine.call(callCtx, callOptions{}, hook, nil, args...)
+	args := []any{p.transformHookContext(&tctx), map[string]any{"stream": stream, "outputs": items}}
+	result, _, err := p.Engine.call(callCtx, callOptions{}, ReplyHook, nil, args...)
 	if err != nil {
 		failure.classify(err)
 		return ReplyResult{}, failure
 	}
-	decoded, reason := decodeReplyResult(result, lengths, p.builtinTextProcessor)
+	decoded, reason := decodeReplyResult(result, lengths)
 	if reason != "" {
 		failure.Class, failure.reason = TransformErrorResult, reason
 		return ReplyResult{}, failure
@@ -614,7 +597,7 @@ func (p *LoadedPlugin) callReply(ctx context.Context, tctx TransformContext, str
 // hold?, findings?, notice?} or {action: "stop", code, message?, findings?,
 // notice?}. lengths are the UTF-16 lengths of the texts by output index. The
 // reason it returns names the member at fault, never its value.
-func decodeReplyResult(result any, lengths map[int]int, builtin bool) (ReplyResult, string) {
+func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 	object, ok := result.(map[string]any)
 	if !ok {
 		return ReplyResult{}, "the result must be an object"
@@ -650,13 +633,7 @@ func decodeReplyResult(result any, lengths map[int]int, builtin bool) (ReplyResu
 			if !isObject {
 				return ReplyResult{}, subject + " must be an object"
 			}
-			fields := []string{"index", "start", "end", "category"}
-			rule := ""
-			if builtin {
-				fields = append(fields, "rule")
-				rule, _ = mask["rule"].(string)
-			}
-			if err := allowMembers(mask, subject, fields...); err != nil {
+			if err := allowMembers(mask, subject, "index", "start", "end", "category"); err != nil {
 				return ReplyResult{}, err.Error()
 			}
 			output, isInteger := integerValue(mask["index"])
@@ -673,7 +650,7 @@ func decodeReplyResult(result any, lengths map[int]int, builtin bool) (ReplyResu
 			if err != nil || utf8.RuneCountInString(category) > maxTransformTextRunes {
 				return ReplyResult{}, fmt.Sprintf("%s.category must be a string of at most %d characters", subject, maxTransformTextRunes)
 			}
-			decoded.Masks = append(decoded.Masks, ReplyMask{Index: int(output), Start: int(start), End: int(end), Category: category, Rule: rule})
+			decoded.Masks = append(decoded.Masks, ReplyMask{Index: int(output), Start: int(start), End: int(end), Category: category})
 		}
 	case "pass":
 		if err := allowMembers(object, "", "action"); err != nil {

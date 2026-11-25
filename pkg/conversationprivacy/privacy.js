@@ -90,6 +90,7 @@ export const settings = { schema: {
       ],
       default: "reject",
     },
+    // Kept so older request privacy profiles can still be validated.
     replies: {
       type: "boolean",
       title: { en: "Mask replies", zh: "遮盖回复" },
@@ -462,7 +463,7 @@ function maskConversationRanges(text, boundaries, configured) {
   return parts.join("");
 }
 
-// The request, attachment, outbound and reply checks share the selected
+// The request, attachment and outbound checks share the selected
 // categories. IP address selection covers both address families.
 function inspectionRules(enterpriseRules, options, isServerIPv6) {
   const selected = options ? (options.categories || []) : AUDIT_CATEGORIES;
@@ -695,31 +696,4 @@ export function egress(ctx, req) {
     }
   }
   return { action: "continue" };
-}
-
-// The gateway supplies complete, independently inspectable segments of each output.
-// With replies on, the same types and rules are masked in the reply.
-export function reply(ctx, res) {
-  const config = ctx.config || {};
-  if (config.replies !== true) return { action: "pass" };
-  const rules = activeRules(config);
-  return replyMasks(rules, res);
-}
-
-export function inspectReply(options, enterpriseRules, isServerIPv6, res) {
-  return replyMasks(inspectionRules(enterpriseRules, options, isServerIPv6), res);
-}
-
-function replyMasks(rules, res) {
-  if (rules.length === 0) return { action: "pass" };
-  const mask = [];
-  for (const output of res.outputs) {
-    for (const rule of rules) {
-      for (const match of ruleMatches(output.text, rule)) {
-        const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
-        mask.push({ index: output.index, start: start, end: match.index + match[0].length, category: rule.category, rule: rule.id });
-      }
-    }
-  }
-  return { action: "continue", mask: mask };
 }

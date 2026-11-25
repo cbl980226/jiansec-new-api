@@ -50,7 +50,7 @@ type ConversationAuditPolicy struct {
 	Categories  []string                     `json:"categories"`
 	Replacement string                       `json:"replacement"`
 	FinalCheck  string                       `json:"final_check"`
-	MaskReplies bool                         `json:"mask_replies"`
+	MaskReplies bool                         `json:"mask_replies"` // Legacy stored field, ignored when relaying replies.
 	Exceptions  []ConversationAuditException `json:"exceptions"`
 
 	Profiles            []ConversationRedactionProfile `json:"profiles,omitempty"`

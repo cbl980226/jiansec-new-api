@@ -47,10 +47,6 @@ type Options struct {
 	Replacement string   `json:"replacement"`
 }
 
-func InspectReply(ctx context.Context, options *Options, rules []map[string]string, stream bool, outputs []jsplugin.ReplyOutput) (jsplugin.ReplyResult, error) {
-	return Processor.CallTextInspectionReply(ctx, stream, outputs, options, rules, moejs.NativeFunc(isServerIPv6))
-}
-
 // InspectConversation returns matches in the original chat message fields and
 // applies individual string replacements without re-encoding other JSON values.
 func InspectConversation(ctx context.Context, body []byte, rules []map[string]string, audit *types.ConversationAudit, checkMaskedText bool, retainedInputLengths map[string]int) ([]byte, error) {

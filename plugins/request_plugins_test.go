@@ -832,11 +832,6 @@ func runReplyHook(t *testing.T, key, config string, stream, final bool, text str
 	t.Helper()
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 	require.True(t, found, key)
-	return runReply(t, plugin, config, stream, final, text)
-}
-
-func runReply(t *testing.T, plugin *jsplugin.LoadedPlugin, config string, stream, final bool, text string) jsplugin.ReplyResult {
-	t.Helper()
 	validated, err := plugin.ValidateConfig(json.RawMessage(config))
 	require.NoError(t, err)
 	ctx := jsplugin.WithFetcher(t.Context(), service.RequestPluginFetcher(plugin, validated))
@@ -854,47 +849,6 @@ func runReply(t *testing.T, plugin *jsplugin.LoadedPlugin, config string, stream
 	}
 	require.NoError(t, err)
 	return result
-}
-
-// masked applies the masks of a result to text as the host does.
-func masked(text string, result jsplugin.ReplyResult) string {
-	units := []rune(text)
-	var out strings.Builder
-	position := 0
-	masks := slices.SortedFunc(slices.Values(result.Masks), func(a, b jsplugin.ReplyMask) int { return a.Start - b.Start })
-	for _, mask := range masks {
-		// The texts here are plain ASCII and CJK: runes are UTF-16 units.
-		out.WriteString(string(units[position:mask.Start]))
-		out.WriteString("***")
-		position = mask.End
-	}
-	out.WriteString(string(units[position:]))
-	return out.String()
-}
-
-func TestConversationPrivacyReplies(t *testing.T) {
-	const text = "Mail jane.doe@example.com or call +14155550123, key Bearer abcdefghijklmnop0123456789 now. 账号密码 demo_user / Sample-Pass!42，用后请注销。"
-	// Replies pass unless the instance asks for them, or when it has nothing
-	// to mask.
-	result := runReply(t, conversationprivacy.Processor, `{}`, true, false, text)
-	assert.Equal(t, jsplugin.ReplyResult{Action: "pass"}, result)
-	result = runReply(t, conversationprivacy.Processor, `{"replies": true, "categories": []}`, true, false, text)
-	assert.Equal(t, jsplugin.ReplyResult{Action: "pass"}, result)
-
-	result = runReply(t, conversationprivacy.Processor, `{"replies": true}`, false, true, text)
-	assert.Equal(t, 0, result.Hold)
-	assert.Equal(t, "Mail *** or call ***, key Bearer *** now. 账号密码 demo_user / ***，用后请注销。", masked(text, result))
-	var categories []string
-	for _, mask := range result.Masks {
-		categories = append(categories, mask.Category)
-	}
-	assert.ElementsMatch(t, []string{"email", "phone", "api_key", "password"}, categories)
-
-	// The gateway assembles safe segments before the detector runs.
-	result = runReply(t, conversationprivacy.Processor, `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, "id EMP-123456, call +14155550123")
-	assert.Zero(t, result.Hold)
-	assert.Equal(t, "id ***, call +14155550123", masked("id EMP-123456, call +14155550123", result))
-	assert.Equal(t, "custom", result.Masks[0].Category)
 }
 
 func TestRequestFilterReply(t *testing.T) {

@@ -122,7 +122,7 @@ func planForPolicy(policy *operation_setting.ConversationAuditPolicy) *Plan {
 	ordinary := request_plugin_setting.GetInstances()
 	plan := newPlanOf(ordinary)
 	if policy.Version >= 2 {
-		if len(policy.Categories) == 0 && len(policy.Rules) == 0 || policy.DefaultMode == "off" && !policy.MaskReplies && len(policy.Exceptions) == 0 {
+		if len(policy.Categories) == 0 && len(policy.Rules) == 0 || policy.DefaultMode == "off" && len(policy.Exceptions) == 0 {
 			return plan
 		}
 		if plan == nil {
@@ -130,7 +130,6 @@ func planForPolicy(policy *operation_setting.ConversationAuditPolicy) *Plan {
 		}
 		plan.policy = policy
 		plan.plugins[privacyProcessor] = conversationprivacy.Processor
-		plan.replies = plan.replies || policy.MaskReplies
 		return plan
 	}
 	var profiles []string
@@ -166,7 +165,6 @@ func planForPolicy(policy *operation_setting.ConversationAuditPolicy) *Plan {
 			ID: id, Name: profile.Name, Plugin: privacyProcessor, Enabled: true, Global: profile.Global,
 			Groups: profile.Groups, Models: profile.Models, Config: profile.Config,
 		})
-		plan.replies = plan.replies || gjson.GetBytes(profile.Config, "replies").Bool()
 		for _, channel := range profile.Channels {
 			plan.privacyChannels[channel] = append(plan.privacyChannels[channel], id)
 			if anchor := profile.ChannelBeforeInstance[channel]; anchor != "" {
@@ -312,9 +310,6 @@ func (p *Plan) scope(stage, group, model string, channelType int, bound []string
 	base := reasoning.ParseModelModifiers(model).Base
 	var scoped []*request_plugin_setting.Instance
 	add := func(instance *request_plugin_setting.Instance) {
-		if instance.Plugin == privacyProcessor && stage == StageReply && !gjson.GetBytes(instance.Config, "replies").Bool() {
-			return
-		}
 		if slices.Contains(scoped, instance) {
 			return
 		}
@@ -329,7 +324,7 @@ func (p *Plan) scope(stage, group, model string, channelType int, bound []string
 		}
 		scoped = append(scoped, instance)
 	}
-	if p.policy != nil && (stage == StageReply && p.policy.MaskReplies || stage == StageEgress && p.readOnlyEgress(channelType) && p.inspection != nil && p.inspection.checkBeforeSend()) {
+	if p.policy != nil && stage == StageEgress && p.readOnlyEgress(channelType) && p.inspection != nil && p.inspection.checkBeforeSend() {
 		scoped = append(scoped, &request_plugin_setting.Instance{Plugin: privacyProcessor, ID: privacyProcessor})
 	}
 	for i := range p.instances {

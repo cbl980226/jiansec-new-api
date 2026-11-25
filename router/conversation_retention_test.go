@@ -179,23 +179,16 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, policyURL, userToken, "").Code)
 	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPut, policyURL, userToken, originalPolicy).Code)
 
-	t.Run("reply masking is independent of request action", func(t *testing.T) {
+	t.Run("saved reply masking no longer filters replies", func(t *testing.T) {
 		const profile = `{"version":2,"default_mode":"off","categories":[],"rules":[{"name":"reply-token","pattern":"^hi$","category":"custom"}],"mask_replies":true,"final_check":"reject","replacement":"***","exceptions":[]}`
 		saved := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, profile)
 		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
 		result := h.post(t, "/v1/chat/completions", relayTestBody)
 		require.Equal(t, http.StatusOK, result.status, result.body)
-		require.Equal(t, "***", gjson.Get(result.body, "choices.0.message.content").String())
-		for _, query := range []string{"", "?mode=off"} {
-			hits := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/privacy-hits"+query, adminToken, "")
-			require.Equal(t, http.StatusOK, hits.Code, hits.Body.String())
-			entry := gjson.GetBytes(hits.Body.Bytes(), `data.items.#(action=="replaced")`)
-			require.Equal(t, "off", entry.Get("mode").String())
-			assert.JSONEq(t, `["reply-token"]`, entry.Get("rules").Raw)
-		}
-		detail := latestConversationAuditDetail(t, api, adminToken)
-		assert.Equal(t, "replaced", detail.Get(`audit.findings.#(rule=="reply-token").action`).String())
-		assert.NotEqual(t, "not_sent", detail.Get("audit.attempts.0.outcome").String())
+		assert.Equal(t, "hi", gjson.Get(result.body, "choices.0.message.content").String())
+		hits := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/privacy-hits", adminToken, "")
+		require.Equal(t, http.StatusOK, hits.Code, hits.Body.String())
+		assert.Empty(t, gjson.GetBytes(hits.Body.Bytes(), "data.items").Array())
 	})
 
 	t.Run("dashboard_session_policy_access", func(t *testing.T) {

@@ -571,17 +571,6 @@ func (r *Realtime) start(id string) *realtimeResponse {
 	if len(r.reply) > 0 {
 		check := newReplyCheck(r.ctx, r.plan, r.reply)
 		check.call, check.stream = r.call, true
-		check.onPrivacyMask = func(action string, findings []relaycommon.RequestPluginFinding) {
-			if r.observe == nil {
-				return
-			}
-			var audit *audittypes.ConversationAudit
-			if i := r.plan.inspection; i != nil && i.options != nil {
-				audit = &audittypes.ConversationAudit{PolicyVersion: i.PolicyVersion, Mode: i.Mode, Group: i.Group, Protocol: r.call.Format, MatchedExceptions: i.MatchedExceptions}
-			}
-			observePrivacy(&audit, r.call.Format, r.call.Group, StageReply, action, findings)
-			r.observe(id, audit)
-		}
 		response.writer = &replyWriter{c: r.c, format: types.RelayFormatOpenAIRealtime, check: check, mode: replyStream, recordAt: -1,
 			socket: func(message []byte) { response.out(r, message) }}
 	}

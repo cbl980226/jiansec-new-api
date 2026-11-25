@@ -135,7 +135,6 @@ export interface AuditPolicy {
   }[]
   replacement: string
   final_check: 'reject' | 'off'
-  mask_replies: boolean
   exceptions: ScopeException[]
 }
 

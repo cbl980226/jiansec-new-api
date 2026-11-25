@@ -98,7 +98,6 @@ const basePolicy: AuditPolicy = {
   rules: [],
   replacement: '[REDACTED]',
   final_check: 'reject',
-  mask_replies: false,
   exceptions: [],
 }
 
@@ -2266,8 +2265,10 @@ it('reveals a focused original match below the folded preview and shows its rule
   )
 })
 
-it('previews overlapping exceptions and reply masking from the current draft', async () => {
+it('previews overlapping request exceptions without reply masking controls', async () => {
+  const savedReplySetting = { mask_replies: true }
   mockAuditSettingsReads({
+    ...savedReplySetting,
     default_mode: 'block',
     exceptions: [
       { scope: 'account_group', value: 'engineering', mode: 'audit' },
@@ -2291,10 +2292,14 @@ it('previews overlapping exceptions and reply masking from the current draft', a
     '[REDACTED]'
   )
   expect(dialog.getByText(/The strictest matching action/)).toBeVisible()
-  await userEvent.click(
-    dialog.getByRole('switch', { name: 'Mask sensitive data in model replies' })
-  )
-  expect(dialog.getByLabelText('Returned to the user')).toHaveTextContent('***')
+  expect(
+    dialog.queryByRole('switch', {
+      name: 'Mask sensitive data in model replies',
+    })
+  ).not.toBeInTheDocument()
+  expect(
+    dialog.queryByLabelText('Returned to the user')
+  ).not.toBeInTheDocument()
   await userEvent.click(dialog.getByRole('button', { name: /Detection rules/ }))
   await userEvent.click(
     dialog.getByRole('button', { name: /Replacement settings/ })

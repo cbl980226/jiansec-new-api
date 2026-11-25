@@ -1918,115 +1918,9 @@ func TestUnifiedPrivacySelectsOneActionBeforeRewriting(t *testing.T) {
 	}
 }
 
-func TestUnifiedPrivacyStreamsLongEnterpriseMatch(t *testing.T) {
-	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":[],"replacement":"[private]","final_check":"reject","rules":[{"name":"reference","pattern":"REF:[a-z]+\\s+END","category":"custom"}]}`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	_, _ = c.Writer.Write([]byte(chatChunk("before REF:"+strings.Repeat("a", 192), "")))
-	_, _ = c.Writer.Write([]byte(chatChunk(" ", "")))
-	assert.NotContains(t, chatText(recorder.Body.String()), "REF:")
-	_, _ = c.Writer.Write([]byte(chatChunk("END after", "")))
-	_, _ = c.Writer.Write([]byte(chatChunk("", "stop")))
-	_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-	finish()
-	assert.Equal(t, "before *** after", chatText(recorder.Body.String()))
-	require.NotNil(t, ConversationAudit(c))
-	assert.Equal(t, []string{"reference"}, ConversationAudit(c).RuleNames())
-}
-
-func TestUnifiedPrivacyChecksSSEEndOfInput(t *testing.T) {
-	const phone = "13800138000"
-	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":["phone"],"replacement":"[private]","final_check":"reject"}`)
-	for _, tc := range []struct{ name, tail, want string }{
-		{"complete data with one newline", strings.TrimSuffix(chatChunk(phone, ""), "\n"), "Call ***"},
-		{"complete data without newline", strings.TrimRight(chatChunk(phone, ""), "\n"), "Call ***"},
-		{"incomplete data", `data: {"choices":[{"delta":{"content":"13800138000`, "Call "},
-		{"no trailing data", "", "Call "},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-			finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
-			c.Writer.Header().Set("Content-Type", "text/event-stream")
-			_, _ = c.Writer.Write([]byte(chatChunk("Call ", "") + tc.tail[:len(tc.tail)/2]))
-			_, _ = c.Writer.WriteString(tc.tail[len(tc.tail)/2:])
-			finish()
-			assert.NotContains(t, recorder.Body.String(), phone)
-			assert.Equal(t, tc.want, chatText(recorder.Body.String()))
-		})
-	}
-}
-
-func TestUnifiedPrivacyRejectsTruncatedJSONAnswer(t *testing.T) {
+func TestUnifiedPrivacyChecksAttachments(t *testing.T) {
 	require.NoError(t, i18n.Init())
-	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":["phone"],"replacement":"[private]","final_check":"reject"}`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
-	c.Writer.Header().Set("Content-Type", "application/json")
-	_, _ = c.Writer.WriteString(`{"choices":[{"message":{"role":"assistant","content":"13800138000`)
-	finish()
-	assert.NotContains(t, recorder.Body.String(), "13800138000")
-	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
-	assert.Equal(t, "request_plugin_failed", gjson.Get(recorder.Body.String(), "error.code").Str)
-}
-
-func TestUnifiedPrivacyUnconfirmedStreamLimitStopsReply(t *testing.T) {
-	require.NoError(t, i18n.Init())
-	previous := constant.StreamScannerMaxBufferMB
-	constant.StreamScannerMaxBufferMB = 1
-	t.Cleanup(func() { constant.StreamScannerMaxBufferMB = previous })
-	useAuditPolicy(t, `{"version":2,"default_mode":"off","categories":[],"rules":[{"name":"staff","category":"custom","pattern":"STAFF-[0-9]+"}],"replacement":"[private]","mask_replies":true,"final_check":"reject"}`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	_, _ = c.Writer.Write([]byte(chatChunk(strings.Repeat("a", 1<<20), "")))
-	_, _ = c.Writer.Write([]byte(chatChunk(strings.Repeat("b", 32), "")))
-	finish()
-	assert.Empty(t, chatText(recorder.Body.String()))
-	assert.Contains(t, recorder.Body.String(), "request_plugin_failed")
-	require.NotNil(t, ConversationAudit(c))
-	assert.True(t, ConversationAudit(c).InspectionFailed)
-}
-
-func TestUnifiedPrivacyWebSocketLongEmail(t *testing.T) {
-	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":["email"],"replacement":"[private]","final_check":"reject"}`)
-	session := newRealtimeSession(t)
-	session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
-	address := strings.Repeat("a", 60) + "@" + strings.Repeat("b", 55) + "." + strings.Repeat("c", 55) + ".example"
-	for _, s := range []string{"Mail " + address[:145], address[145:] + " now."} {
-		session.ServerEvent("response.text.delta", realtimeDelta("response.text.delta", s), nil, 0)
-	}
-	assert.Contains(t, strings.Join(session.client, ""), "Mail ")
-	session.ServerEvent("response.done", realtimeDone(gin.H{"type": "text", "text": "Mail " + address + " now."}), nil, 0)
-	var text strings.Builder
-	for _, message := range session.client {
-		if gjson.Get(message, "type").Str == "response.text.delta" {
-			text.WriteString(gjson.Get(message, "delta").Str)
-		}
-		assert.False(t, strings.Contains(message, address[:32]))
-	}
-	assert.Equal(t, "Mail *** now.", text.String())
-	assert.Equal(t, "Mail *** now.", gjson.Get(session.client[len(session.client)-1], "response.output.0.content.0.text").Str)
-}
-
-func TestUnifiedPrivacyRealtimeTranscriptChecksBeforeRelease(t *testing.T) {
-	require.NoError(t, i18n.Init())
-	useAuditPolicy(t, `{"version":2,"default_mode":"off","mask_replies":true,"categories":[],"replacement":"[private]","final_check":"reject","rules":[{"name":"staff","category":"custom","pattern":"STAFF-[a-z]+-END"}]}`)
-	session := newRealtimeSession(t)
-	session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
-	value := "STAFF-" + strings.Repeat("a", 192) + "-END"
-	for _, chunk := range []string{value[:160], value[160:]} {
-		session.ServerEvent("response.audio_transcript.delta", realtimeDelta("response.audio_transcript.delta", chunk), nil, 0)
-	}
-	session.ServerEvent("response.done", realtimeDone(gin.H{"type": "audio", "transcript": value}), nil, 0)
-	for _, message := range session.client {
-		assert.False(t, strings.Contains(message, "STAFF-"), "unconfirmed transcript reached client")
-	}
-	assert.Contains(t, strings.Join(session.client, ""), "response_rejected")
-}
-func TestUnifiedPrivacyChecksAttachmentsAndReplies(t *testing.T) {
-	require.NoError(t, i18n.Init())
-	useAuditPolicy(t, `{"version":2,"default_mode":"replace","mask_replies":true,"categories":["ip"],"replacement":"[internal]","final_check":"reject","rules":[{"name":"staff","pattern":"EMP-[0-9]+","category":"custom","replacement":"[staff]"}]}`)
+	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["ip"],"replacement":"[internal]","final_check":"reject","rules":[{"name":"staff","pattern":"EMP-[0-9]+","category":"custom","replacement":"[staff]"}]}`)
 	c := newContext(chatBody(chatFile("contact.txt", dataURI("text/plain", []byte("EMP-75")))), "default")
 	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
@@ -2036,19 +1930,11 @@ func TestUnifiedPrivacyChecksAttachmentsAndReplies(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Equal(t, "blocked", ConversationAudit(c).Findings[0].Action)
 
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	finish := Reply(c, types.RelayFormatOpenAI, replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions))
-	writeAnswer(c, chatAnswer("host 2001:db8::ca and EMP-32"))
-	finish()
-	assert.Equal(t, "host *** and ***", gjson.Get(recorder.Body.String(), "choices.0.message.content").String())
-	assert.ElementsMatch(t, []string{"ipv6", "staff"}, ConversationAudit(c).RuleNames())
-
 	session := newRealtimeSession(t)
 	event, err := common.Marshal(map[string]any{"type": "conversation.item.create", "item": map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_file", "filename": "staff.pdf", "file_data": dataURI("application/pdf", testPDF("EMP-75", ""))}}}})
 	require.NoError(t, err)
 	_, dropped := session.ClientEvent("conversation.item.create", event)
 	assert.True(t, dropped)
-
 }
 
 func TestUnifiedPrivacyChecksFinalTaskBody(t *testing.T) {
@@ -2304,14 +2190,17 @@ func TestConversationAuditIdentifiesVideoWithoutPluginBinding(t *testing.T) {
 	assert.Equal(t, "openai_video", audit.Protocol)
 }
 
-func TestWholeChainDryRunAppliesChannelPrivacy(t *testing.T) {
+func TestWholeChainDryRunAppliesChannelPrivacyOnlyToRequests(t *testing.T) {
+	setupReplyPlugins(t, `[
+		{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["token"]}}
+	]`)
 	useAuditPolicy(t, `{"default_mode":"off","profiles":[{"id":"mail","name":"Email","enabled":true,"channels":[9],"config":{"categories":["email"],"replies":true}}]}`)
-	reply := "mail reply@example.org"
+	reply := "mail reply@example.org token"
 	result := DryRun(t.Context(), DryRunInput{Format: "openai", Model: "gpt", Channel: &jsplugin.TransformChannel{ID: 9, Type: 1}, Body: []byte(`{"messages":[{"content":"mail user@example.org"}]}`), Reply: &reply})
 	require.Nil(t, result.Failed)
 	require.Nil(t, result.Rejected)
 	assert.Equal(t, "mail [REDACTED]", gjson.GetBytes(result.Body, "messages.0.content").String())
-	assert.Equal(t, "mail ***", gjson.GetBytes(result.Reply, "text").String())
+	assert.Equal(t, "mail reply@example.org ***", gjson.GetBytes(result.Reply, "text").String())
 }
 
 func TestConversationPrivacyRecordsOnlyAppliedChanges(t *testing.T) {
@@ -2324,22 +2213,6 @@ func TestConversationPrivacyRecordsOnlyAppliedChanges(t *testing.T) {
 	require.Len(t, audit.Findings, 1)
 	assert.Equal(t, "observed", audit.Findings[0].Action)
 	assert.Equal(t, "STAFF", gjson.GetBytes(storedBody(t, c), "messages.0.content").String())
-
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
-	writeAnswer(c, chatAnswer("staff@example.org"))
-	finish()
-	assert.Equal(t, "***", gjson.Get(recorder.Body.String(), "choices.0.message.content").String())
-	audit = ConversationAudit(c)
-	require.NotNil(t, audit)
-	var rules []string
-	for _, f := range audit.Findings {
-		assert.Equal(t, "replaced", f.Action)
-		assert.Equal(t, 1, f.Count)
-		rules = append(rules, f.Rule)
-	}
-	assert.ElementsMatch(t, []string{"email", "internal-address"}, rules)
 }
 
 func TestTaskSubmissionStages(t *testing.T) {
