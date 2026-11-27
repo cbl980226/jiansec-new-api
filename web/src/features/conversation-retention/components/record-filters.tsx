@@ -108,10 +108,7 @@ export function RecordFilters<T extends ConversationSummary>(props: {
           aria-label={t('Privacy category')}
           placeholder={t('Privacy category')}
           className='h-8 min-w-0 text-sm'
-          options={Object.entries({
-            ...sensitiveDataCategories,
-            ip: 'IP address',
-          })
+          options={Object.entries(sensitiveDataCategories)
             .filter(([key]) => key !== 'ipv4' && key !== 'ipv6')
             .map(([value, label]) => ({ value, label: t(label) }))}
           value={props.filters.category ?? ''}

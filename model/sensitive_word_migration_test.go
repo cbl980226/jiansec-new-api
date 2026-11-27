@@ -240,6 +240,12 @@ func TestUnifiedConversationPolicyScopesAndStoredSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, policy.Version)
 	assert.Len(t, policy.Categories, 7)
+	assert.Equal(t, "regex", policy.Detector)
+	assert.Equal(t, "builtin", policy.RegexSource)
+	legacyMixed, err := parseConversationAuditPolicy(`{"default_mode":"block","rules":[{"name":"staff","category":"custom","pattern":"STAFF-[0-9]+"}]}`)
+	require.NoError(t, err)
+	assert.Equal(t, 2, legacyMixed.Version)
+	assert.Empty(t, legacyMixed.RegexSource, "keep both existing regex sources")
 	mode, matches := policy.Resolve("research", "personal", "gen", 10)
 	assert.Equal(t, "audit", mode)
 	require.Len(t, matches, 1)
@@ -292,7 +298,11 @@ func TestUnifiedConversationPolicyScopesAndStoredSettings(t *testing.T) {
 	}
 	encoded, err := common.Marshal(policy)
 	require.NoError(t, err)
-	assert.JSONEq(t, unified, string(encoded))
+	canonical, err := sjson.Set(unified, "detector", "regex")
+	require.NoError(t, err)
+	canonical, err = sjson.Set(canonical, "regex_source", "custom")
+	require.NoError(t, err)
+	assert.JSONEq(t, canonical, string(encoded))
 }
 
 func TestUnifiedConversationPolicyPersistenceAcrossDatabases(t *testing.T) {
@@ -311,6 +321,10 @@ func TestUnifiedConversationPolicyPersistenceAcrossDatabases(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, 2, policy.Version)
 			policy.MaskReplies = true
+			policy.RuleTypes = map[string]bool{}
+			policy.Detector = "regex"
+			policy.RegexSource = "custom"
+			policy.Allowlist = operation_setting.ConversationAuditAllowlist{{Type: "ip_cidr", Value: "192.0.2.0/24"}}
 			policy.Exceptions = append(policy.Exceptions, operation_setting.ConversationAuditException{Scope: "channel", Value: "23", Mode: "replace"})
 			encoded, err := common.Marshal(policy)
 			require.NoError(t, err)
@@ -328,7 +342,20 @@ func TestUnifiedConversationPolicyPersistenceAcrossDatabases(t *testing.T) {
 				assert.Equal(t, "replace", mode)
 				assert.Len(t, matched, 2)
 				assert.True(t, live.MaskReplies)
+				assert.Equal(t, "regex", live.Detector)
+				assert.Equal(t, "custom", live.RegexSource)
+				assert.NotNil(t, live.RuleTypes)
+				assert.Empty(t, live.RuleTypes)
+				assert.Equal(t, "ip_cidr", live.Allowlist.Match("ip", "192.0.2.8"))
 			}
+			// The previous gateway accepted this raw option and supplied the missing
+			// reserved switch in memory. Startup must still activate its existing rule.
+			const oldPartial = `{"version":2,"detector":"regex","regex_source":"custom","default_mode":"block","categories":[],"replacement":"[MASK]","final_check":"reject","rule_types":{"custom:Project":false},"rules":[{"name":"token","pattern":"TOK","category":"api_key"}]}`
+			require.NoError(t, db.Model(&Option{}).Where(&Option{Key: key}).Update("value", oldPartial).Error)
+			require.NoError(t, updateOptionMap(key, requireOptionValue(t, db, key)))
+			active := operation_setting.GetConversationAuditPolicy()
+			assert.True(t, active.HasDetectors())
+			assert.Equal(t, map[string]bool{"api_key": true, "custom:Project": false}, active.EffectiveRuleTypes(nil))
 			assert.Equal(t, "preserve", requireOptionValue(t, db, "another-option"))
 		})
 	}

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
-import { type ReactNode, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -42,20 +42,26 @@ import { toIntlLocale } from '@/i18n/languages'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
-import { sensitiveDataCategories } from '@/lib/sensitive-data'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getPrivacyHits, getRecords } from '../api'
-import { privacyActionColors, privacyActionLabels } from '../audit-policy'
+import {
+  privacyActionColors,
+  privacyActionLabels,
+  privacyCategoryLabel,
+} from '../audit-policy'
 import type {
+  AuditSettings,
   ConversationFilters,
   ConversationPage,
   ConversationSummary,
   PrivacyHit,
 } from '../types'
 import { useConversationCleanup } from '../use-conversation-cleanup'
+import { AuditSettingsDialog } from './audit-policy-settings'
 import { CleanupActions } from './cleanup-actions'
+import { HitStatistics } from './hit-statistics'
 import { RecordFilters } from './record-filters'
 import { RecordSheet } from './record-sheet'
 
@@ -85,11 +91,18 @@ function selectionKey(row: ConversationSummary) {
     : String(row.id)
 }
 
-export function RecordList(props: { auditSettings: ReactNode }) {
+export function RecordList(props: {
+  openRetentionSettings?: boolean
+  onRetentionSettingsClose?: () => void
+}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const userId = useAuthStore((state) => state.auth.user?.id)
-  const [view, setView] = useState<'all' | 'hits'>('all')
+  const [view, setView] = useState<'all' | 'hits' | 'stats'>('all')
+  const [settingsDraft, setSettingsDraft] = useState<AuditSettings | null>(null)
+  const [returnFromStats, setReturnFromStats] = useState<typeof view | null>(
+    null
+  )
   const privacyHits = view === 'hits'
   const [page, setPage] = useState<ConversationFilters>({ p: 1, page_size: 20 })
   const [draft, setDraft] = useState<
@@ -114,6 +127,7 @@ export function RecordList(props: { auditSettings: ReactNode }) {
       page,
     ],
     queryFn: () => (privacyHits ? getPrivacyHits(page) : getRecords(page)),
+    enabled: view !== 'stats',
     retry: false,
   })
   const records = query.isError
@@ -186,11 +200,7 @@ export function RecordList(props: { auditSettings: ReactNode }) {
                   variant='secondary'
                   className='bg-info/10 text-info'
                 >
-                  {t(
-                    category === 'ip'
-                      ? 'IP address'
-                      : sensitiveDataCategories[category] || category
-                  )}
+                  {privacyCategoryLabel(t, category)}
                 </Badge>
               ))}
             />
@@ -405,7 +415,7 @@ export function RecordList(props: { auditSettings: ReactNode }) {
         {t('Conversation audit')}
       </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        {!privacyHits && (
+        {view === 'all' && (
           <CleanupActions
             cleanup={cleanup}
             selection={selection}
@@ -417,13 +427,29 @@ export function RecordList(props: { auditSettings: ReactNode }) {
             onExitSelection={() => setSelection(null)}
           />
         )}
-        {!selection && props.auditSettings}
+        {!selection && (
+          <AuditSettingsDialog
+            {...props}
+            resumeDraft={returnFromStats ? null : settingsDraft}
+            onDiscardDraft={() => {
+              setSettingsDraft(null)
+              setReturnFromStats(null)
+            }}
+            onViewStats={(draft) => {
+              setSettingsDraft(draft)
+              setReturnFromStats(view)
+              setView('stats')
+            }}
+          />
+        )}
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <Tabs
           value={view}
           onValueChange={(value) => {
-            if (value !== 'all' && value !== 'hits') return
+            if (value !== 'all' && value !== 'hits' && value !== 'stats') return
+            setSettingsDraft(null)
+            setReturnFromStats(null)
             setView(value)
             setSelected(null)
             setSelection(null)
@@ -435,142 +461,158 @@ export function RecordList(props: { auditSettings: ReactNode }) {
           <TabsList aria-label={t('Conversation audit')}>
             <TabsTrigger value='all'>{t('All conversations')}</TabsTrigger>
             <TabsTrigger value='hits'>{t('Privacy hits')}</TabsTrigger>
+            <TabsTrigger value='stats'>{t('Hit statistics')}</TabsTrigger>
           </TabsList>
-          <TabsContent value={view} className='space-y-4'>
-            <RecordFilters
-              privacyHits={privacyHits}
-              table={table}
-              filters={draft}
-              onChange={(patch) =>
-                setDraft((previous) => ({ ...previous, ...patch }))
-              }
-              onReset={() => {
-                if (selection) setSelection(new Map())
-                setDraft({})
-                setPage({ p: 1, page_size: page.page_size })
-              }}
-              onSearch={() => {
-                if (invalid) return
-                const sameFilters = (
-                  [
-                    'username',
-                    'category',
-                    'mode',
-                    'user_id',
-                    'start_timestamp',
-                    'end_timestamp',
-                    'model',
-                    'tool',
-                  ] as const
-                ).every((key) => page[key] === draft[key])
-                if (page.p === 1 && sameFilters) void query.refetch()
-                else {
-                  if (selection && !sameFilters) setSelection(new Map())
-                  setPage({ ...draft, p: 1, page_size: page.page_size })
-                }
-              }}
-              isFetching={query.isFetching}
-            />
-            {invalid && (
-              <Alert variant='destructive'>
-                <AlertDescription>
-                  {invalidRange
-                    ? t('End time must be after start time')
-                    : t('Invalid conversation filters')}
-                </AlertDescription>
-              </Alert>
-            )}
-            {query.isError && (
-              <Alert variant='destructive'>
-                <AlertDescription>
-                  {t('Failed to load conversation records')}
-                  <Button
-                    variant='outline'
-                    size='sm'
-                    onClick={() => void query.refetch()}
-                  >
-                    {t('Retry')}
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            )}
-            <div
-              className={cn(
-                'conversation-records-table bg-card overflow-hidden rounded-2xl border [&_table]:table-fixed [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3',
-                privacyHits
-                  ? '[&_table]:min-w-[92rem]'
-                  : '[&_table]:min-w-[72rem]'
-              )}
-            >
-              <DataTablePage
-                table={table}
-                columns={columns}
-                isLoading={query.isPending}
-                isFetching={query.isFetching}
-                fixedHeight={false}
-                paginationInFooter={false}
-                toolbarProps={null}
-                className='space-y-0 sm:space-y-0'
-                tableClassName='rounded-none border-0'
-                tableHeaderClassName='bg-muted/50 [&_th]:h-11 [&_th]:px-4 [&_th]:text-[13px] [&_th]:font-medium [&_th]:text-foreground'
-                renderRow={
-                  privacyHits
-                    ? (row, helpers) => (
-                        <DataTableRow
-                          key={row.id}
-                          row={row}
-                          className='h-16 cursor-pointer'
-                          getColumnClassName={(id) =>
-                            helpers.getCellClassName(id)
-                          }
-                          onClick={(event) => {
-                            if (
-                              !event.currentTarget.contains(
-                                event.target as Node
-                              ) ||
-                              (event.target as Element).closest(
-                                'button, a, [role="button"]'
-                              )
-                            ) {
-                              return
-                            }
-                            setSelected(row.original)
-                          }}
-                        />
-                      )
+          {view === 'stats' ? (
+            <TabsContent value='stats'>
+              <HitStatistics
+                onBackToRules={
+                  returnFromStats
+                    ? () => {
+                        setView(returnFromStats)
+                        setReturnFromStats(null)
+                      }
                     : undefined
                 }
-                getRowClassName={(row, context) =>
-                  cn(
-                    !context.isMobile && 'h-16',
-                    (row.original.id === selected?.id ||
-                      selection?.has(selectionKey(row.original))) &&
-                      'bg-primary/5'
-                  )
-                }
-                getColumnClassName={(columnId, kind) =>
-                  cn(
-                    'px-4 text-[13px]',
-                    kind === 'header' && columnWidths[columnId],
-                    columnId === 'title' && '[&:has([role=checkbox])]:pr-4',
-                    columnId === 'actions' && 'text-right'
-                  )
-                }
-                emptyTitle={
-                  query.isError
-                    ? t('Failed to load conversation records')
-                    : t('No records')
-                }
               />
-            </div>
-            {selected !== null && (
-              <RecordSheet
-                privacyHit={privacyHits}
-                record={selected}
-                onClose={() => setSelected(null)}
+            </TabsContent>
+          ) : (
+            <TabsContent value={view} className='space-y-4'>
+              <RecordFilters
+                privacyHits={privacyHits}
+                table={table}
+                filters={draft}
+                onChange={(patch) =>
+                  setDraft((previous) => ({ ...previous, ...patch }))
+                }
+                onReset={() => {
+                  if (selection) setSelection(new Map())
+                  setDraft({})
+                  setPage({ p: 1, page_size: page.page_size })
+                }}
+                onSearch={() => {
+                  if (invalid) return
+                  const sameFilters = (
+                    [
+                      'username',
+                      'category',
+                      'mode',
+                      'user_id',
+                      'start_timestamp',
+                      'end_timestamp',
+                      'model',
+                      'tool',
+                    ] as const
+                  ).every((key) => page[key] === draft[key])
+                  if (page.p === 1 && sameFilters) void query.refetch()
+                  else {
+                    if (selection && !sameFilters) setSelection(new Map())
+                    setPage({ ...draft, p: 1, page_size: page.page_size })
+                  }
+                }}
+                isFetching={query.isFetching}
               />
-            )}
-          </TabsContent>
+              {invalid && (
+                <Alert variant='destructive'>
+                  <AlertDescription>
+                    {invalidRange
+                      ? t('End time must be after start time')
+                      : t('Invalid conversation filters')}
+                  </AlertDescription>
+                </Alert>
+              )}
+              {query.isError && (
+                <Alert variant='destructive'>
+                  <AlertDescription>
+                    {t('Failed to load conversation records')}
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      onClick={() => void query.refetch()}
+                    >
+                      {t('Retry')}
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+              <div
+                className={cn(
+                  'conversation-records-table bg-card overflow-hidden rounded-2xl border [&_table]:table-fixed [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3',
+                  privacyHits
+                    ? '[&_table]:min-w-[92rem]'
+                    : '[&_table]:min-w-[72rem]'
+                )}
+              >
+                <DataTablePage
+                  table={table}
+                  columns={columns}
+                  isLoading={query.isPending}
+                  isFetching={query.isFetching}
+                  fixedHeight={false}
+                  paginationInFooter={false}
+                  toolbarProps={null}
+                  className='space-y-0 sm:space-y-0'
+                  tableClassName='rounded-none border-0'
+                  tableHeaderClassName='bg-muted/50 [&_th]:h-11 [&_th]:px-4 [&_th]:text-[13px] [&_th]:font-medium [&_th]:text-foreground'
+                  renderRow={
+                    privacyHits
+                      ? (row, helpers) => (
+                          <DataTableRow
+                            key={row.id}
+                            row={row}
+                            className='h-16 cursor-pointer'
+                            getColumnClassName={(id) =>
+                              helpers.getCellClassName(id)
+                            }
+                            onClick={(event) => {
+                              if (
+                                !event.currentTarget.contains(
+                                  event.target as Node
+                                ) ||
+                                (event.target as Element).closest(
+                                  'button, a, [role="button"]'
+                                )
+                              ) {
+                                return
+                              }
+                              setSelected(row.original)
+                            }}
+                          />
+                        )
+                      : undefined
+                  }
+                  getRowClassName={(row, context) =>
+                    cn(
+                      !context.isMobile && 'h-16',
+                      (row.original.id === selected?.id ||
+                        selection?.has(selectionKey(row.original))) &&
+                        'bg-primary/5'
+                    )
+                  }
+                  getColumnClassName={(columnId, kind) =>
+                    cn(
+                      'px-4 text-[13px]',
+                      kind === 'header' && columnWidths[columnId],
+                      columnId === 'title' && '[&:has([role=checkbox])]:pr-4',
+                      columnId === 'actions' && 'text-right'
+                    )
+                  }
+                  emptyTitle={
+                    query.isError
+                      ? t('Failed to load conversation records')
+                      : t('No records')
+                  }
+                />
+              </div>
+              {selected !== null && (
+                <RecordSheet
+                  privacyHit={privacyHits}
+                  record={selected}
+                  onClose={() => setSelected(null)}
+                />
+              )}
+            </TabsContent>
+          )}
         </Tabs>
       </SectionPageLayout.Content>
     </SectionPageLayout>

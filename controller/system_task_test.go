@@ -33,7 +33,7 @@ func TestConversationCleanupScheduledTaskUsesRetentionAndReportsProgress(t *test
 		model.DB, *setting = previousDB, previousSetting
 		require.NoError(t, sqlDB.Close())
 	})
-	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}, &model.ConversationRecord{}, &model.ConversationBody{}))
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}, &model.ConversationRecord{}, &model.ConversationBody{}, &model.ConversationHit{}))
 	var handler service.ScheduledSystemTaskHandler = conversationCleanupHandler{}
 	assert.Equal(t, time.Hour, handler.Interval())
 	setting.BodyRetentionDays = 7

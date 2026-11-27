@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -44,7 +48,7 @@ func newConversationAdminAPI(t *testing.T, h *relayHarness) (*gin.Engine, string
 		common.OptionMap = previousOptions
 		common.OptionMapRWMutex.Unlock()
 	})
-	require.NoError(t, model.DB.AutoMigrate(&model.ConversationRecord{}, &model.ConversationBody{}, &model.UserSession{}, &model.AuditLog{}, &model.SystemTask{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ConversationRecord{}, &model.ConversationBody{}, &model.ConversationHit{}, &model.UserSession{}, &model.AuditLog{}, &model.SystemTask{}))
 	admin := model.User{Username: "retention-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "retention-admin"}
 	require.NoError(t, model.DB.Create(&admin).Error)
 	var user model.User
@@ -205,7 +209,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, denied.Code)
 			assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED")
 		}
-		const policy = `{"version":2,"default_mode":"audit","categories":["phone","email","id_card","bank_card","api_key","password","ip"],"rules":[],"mask_replies":false,"final_check":"reject","replacement":"[REDACTED]","exceptions":[]}`
+		const policy = `{"version":2,"detector":"regex","regex_source":"builtin","default_mode":"audit","categories":["phone","email","id_card","bank_card","api_key","password","ip"],"rules":[],"mask_replies":false,"final_check":"reject","replacement":"[REDACTED]","exceptions":[]}`
 		saved := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
 		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
 		const optionURL = "/api/option/"
@@ -275,9 +279,9 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 				tool := gjson.Get(upstream[0].Body, "messages.2.content").String()
 				if tc.mode == "replace" {
 					assert.NotContains(t, upstream[0].Body, "13800138000")
-					assert.NotContains(t, upstream[0].Body, "RPT-4217")
+					assert.Contains(t, upstream[0].Body, "RPT-4217", "inactive enterprise rules do not replace the report number")
 					assert.Equal(t, "🚀 联系：Contact [REDACTED] about the ticket. Check [REDACTED]:8443. Review the password policy at 13:45.", user)
-					assert.Equal(t, `Internal report [REDACTED] is ready. Host [[REDACTED]]:8443, password = "[REDACTED]".`, tool)
+					assert.Equal(t, `Internal report RPT-4217 is ready. Host [[REDACTED]]:8443, password = "[REDACTED]".`, tool)
 				} else {
 					assert.Equal(t, userText, user)
 					assert.Equal(t, toolText, tool)
@@ -317,11 +321,10 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 			assert.Equal(t, tc.mode, audit.Get("mode").String())
 			assert.Equal(t, "vip", audit.Get("group").String())
 			findings := audit.Get("findings")
-			require.Len(t, findings.Array(), 5)
+			require.Len(t, findings.Array(), 4)
 			for _, expected := range []struct{ category, path, value string }{
 				{"phone", "/messages/0/content", "13800138000"},
 				{"ipv4", "/messages/0/content", "10.24.8.17"},
-				{"custom", "/messages/2/content", "RPT-4217"},
 				{"ipv6", "/messages/2/content", "2001:db8::27"},
 				{"password", "/messages/2/content", "ticket-Only42!"},
 			} {
@@ -331,7 +334,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 				assert.EqualValues(t, 1, finding.Get("count").Int(), expected.category)
 				assert.NotContains(t, audit.Raw, expected.value)
 			}
-			assert.Equal(t, "report-number", findings.Get(`#(category=="custom").rule`).String())
+			assert.False(t, findings.Get(`#(category=="custom")`).Exists())
 			attempts := audit.Get("attempts").Array()
 			require.Len(t, attempts, 1)
 			if tc.mode == "block" {
@@ -385,9 +388,11 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 		})
 	}
 	t.Run("overlapping_source_matches", func(t *testing.T) {
+		prior := operation_setting.GetConversationAuditPolicy()
+		t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(prior) })
 		h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
 		h.upstream.reset()
-		policy := `{"default_mode":"replace","groups":{},"rules":[{"name":"report-number","pattern":"RPT-[0-9]{11}","category":"custom"},{"name":"literal-marker","pattern":"REDACTED","category":"custom"}]}`
+		policy := `{"version":2,"detector":"regex","regex_source":"custom","categories":["phone"],"replacement":"[REDACTED]","final_check":"reject","default_mode":"replace","rules":[{"name":"report-number","pattern":"RPT-[0-9]{11}","category":"custom"},{"name":"report-suffix","pattern":"13800138000","category":"custom"},{"name":"literal-marker","pattern":"REDACTED","category":"custom"}]}`
 		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		body := strings.Replace(relayTestBody, "hello there", "Review RPT-13800138000 today.", 1)
@@ -399,7 +404,7 @@ func TestConversationAuditThroughRelay(t *testing.T) {
 		audit := latestConversationAuditDetail(t, api, adminToken).Get("audit")
 		findings := audit.Get("findings")
 		require.Len(t, findings.Array(), 2)
-		assert.Equal(t, "replaced", findings.Get(`#(category=="phone").action`).String())
+		assert.Equal(t, "replaced", findings.Get(`#(rule=="report-suffix").action`).String())
 		assert.Equal(t, "replaced", findings.Get(`#(rule=="report-number").action`).String())
 		assert.NotContains(t, audit.Raw, "literal-marker", "generated replacement text is not a source or egress hit")
 	})
@@ -568,6 +573,290 @@ func latestConversationAuditDetail(t *testing.T, api http.Handler, adminToken st
 	return gjson.GetBytes(response.Body.Bytes(), "data")
 }
 
+func TestStoredV1RulesKeepUnifiedInspection(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key")
+	channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, channel)
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	const legacy = `{"version":1,"default_mode":"audit","rules":[{"name":"Staff number","category":"custom","pattern":"EMP-[0-9]+"}]}`
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: legacy}))
+	file := base64.StdEncoding.EncodeToString([]byte("EMP-123"))
+	chat := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":[{"type":"text","text":"Read the file"},{"type":"file","file":{"filename":"staff.txt","file_data":"data:text/plain;base64,%s"}}]}]}`, relayTestModel, file)
+	result := h.post(t, "/v1/chat/completions", chat)
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	audit := latestConversationAuditDetail(t, api, admin).Get("audit")
+	assert.EqualValues(t, 1, audit.Get(`findings.#(rule=="Staff number").count`).Int())
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_test","object":"response","model":"gpt-4o-mini","status":"completed","output":[]}`)
+	}
+	result = h.post(t, "/v1/responses", fmt.Sprintf(`{"model":%q,"input":"Summarize the meeting"}`, relayTestModel))
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	audit = latestConversationAuditDetail(t, api, admin).Get("audit")
+	assert.Equal(t, "clear", audit.Get("attempts.0.content_status").String())
+}
+
+func TestConversationAuditExclusiveDetector(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	const policy = `{"version":2,"default_mode":"replace","categories":["email"],"detector":"regex","regex_source":"%s","replacement":"[MASK]","final_check":"reject","rules":[{"name":"ticket","category":"custom","pattern":"RPT-[0-9]+"}]}`
+	const message = "user@corp.example RPT-42"
+	t.Run("existing v2 keeps both regex sources until a source is saved", func(t *testing.T) {
+		previousRetention := operation_setting.ConversationRetentionSnapshot().Options()
+		t.Cleanup(func() { require.NoError(t, model.UpdateOptionsBulk(previousRetention)) })
+		const old = `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"[MASK]","final_check":"reject","rules":[{"name":"ticket","category":"custom","pattern":"RPT-[0-9]+"}]}`
+		require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: old}))
+		const path = "/api/conversation-retention/audit-settings"
+		settings := conversationAPIRequest(t, api, http.MethodGet, path, admin, "")
+		require.Equal(t, http.StatusOK, settings.Code)
+		draft, err := sjson.Set(gjson.GetBytes(settings.Body.Bytes(), "data").Raw, "retention.body_retention_days", 5)
+		require.NoError(t, err)
+		for _, tc := range []struct{ source, want string }{
+			{"", "[MASK] [MASK]"},
+			{"custom", "user@corp.example [MASK]"},
+			{"", "user@corp.example [MASK]"}, // A previously opened retention form omits the source.
+		} {
+			payload := draft
+			if tc.source != "" {
+				payload, err = sjson.Set(draft, "policy.regex_source", tc.source)
+				require.NoError(t, err)
+			}
+			saved := conversationAPIRequest(t, api, http.MethodPut, path, admin, payload)
+			require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+			h.upstream.reset()
+			result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", message, 1))
+			require.Equal(t, http.StatusOK, result.status)
+			sent := h.upstream.captured()
+			require.Len(t, sent, 1)
+			assert.Equal(t, tc.want, gjson.Get(sent[0].Body, "messages.0.content").String())
+		}
+	})
+	for _, tc := range []struct{ source, want string }{
+		{"builtin", "[MASK] RPT-42"},
+		{"custom", "user@corp.example [MASK]"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			res := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, fmt.Sprintf(policy, tc.source))
+			require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+			h.upstream.reset()
+			res2 := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", message, 1))
+			require.Equal(t, http.StatusOK, res2.status, res2.body)
+			sent := h.upstream.captured()
+			require.Len(t, sent, 1)
+			assert.Equal(t, tc.want, gjson.Get(sent[0].Body, "messages.0.content").String())
+		})
+	}
+	t.Run("older dashboard retains the selected rule source", func(t *testing.T) {
+		const path = "/api/conversation-retention/audit-policy"
+		draft := fmt.Sprintf(policy, "custom")
+		saved := conversationAPIRequest(t, api, http.MethodPut, path, admin, draft)
+		require.Equal(t, http.StatusOK, saved.Code)
+		legacy := strings.Replace(draft, `"detector":"regex","regex_source":"custom",`, "", 1)
+		policyOnlyAction := strings.Replace(legacy, `"default_mode":"replace"`, `"default_mode":"block"`, 1)
+		saved = conversationAPIRequest(t, api, http.MethodPut, path, admin, policyOnlyAction)
+		require.Equal(t, http.StatusOK, saved.Code)
+		assert.Equal(t, "custom", gjson.GetBytes(saved.Body.Bytes(), "data.regex_source").String())
+	})
+	t.Run("allow only matched values across ingress and egress", func(t *testing.T) {
+		const draft = `{"version":2,"default_mode":"replace","detector":"regex","regex_source":"builtin","categories":["email","ip"],"replacement":"[MASK]","final_check":"reject","allowlist":[{"type":"exact","value":"support@example.com"},{"type":"domain_suffix","value":"docs.example.org"},{"type":"ip_cidr","value":"192.0.2.0/24"},{"type":"ip_cidr","value":"2001:db8::/32"}]}`
+		res := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, draft)
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		const input = "support@example.com help@Sub.Docs.Example.org other@notdocs.example.org 192.0.2.17 192.0.3.17 2001:db8::42"
+		const want = "support@example.com help@Sub.Docs.Example.org [MASK] 192.0.2.17 [MASK] 2001:db8::42"
+		h.upstream.reset()
+		result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", input, 1))
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		sent := h.upstream.captured()
+		require.Len(t, sent, 1)
+		assert.Equal(t, want, gjson.Get(sent[0].Body, "messages.0.content").String())
+		for _, invalid := range []string{
+			strings.Replace(draft, "192.0.2.0/24", "192.0.2.0/42", 1),
+			strings.Replace(draft, "docs.example.org", "https://docs.example.org/path", 1),
+			strings.Replace(draft, "ip_cidr", "other", 1),
+		} {
+			rr := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, invalid)
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+		}
+	})
+}
+
+// Set ASTRLINK_GUARD_HOME to the bundled worker and model to run the same
+// route-level assertions against the weights shipped in the gateway image.
+func TestAstrLinkGuardThroughRelay(t *testing.T) {
+	if _, configured := os.LookupEnv("ASTRLINK_GUARD_HOME"); !configured {
+		if _, err := os.Stat(filepath.Join("/opt/astrlink-guard", "astrlink-privacy-worker")); os.IsNotExist(err) {
+			t.Skip("set ASTRLINK_GUARD_HOME to run the bundled INT8 model")
+		}
+	}
+	const user = "🚀 请联系张伟，邮箱 zhang@example.org。"
+	const tool = "收货地址：北京市海淀区中关村大街 27 号。"
+	const protected = "请联系李雷核对结果。"
+	const mask = "[PRIVATE]"
+	for _, tc := range []struct {
+		name, path, body, userPath, toolPath, instructionPath, reply string
+		channel                                                      int
+	}{
+		{"chat stream passthrough", "/v1/chat/completions",
+			`{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"system","content":%q},{"role":"user","content":%q},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":%q}]}`,
+			"messages.1.content", "messages.3.content", "messages.0.content", "", constant.ChannelTypeOpenAI},
+		{"responses", "/v1/responses",
+			`{"model":"gpt-4o-mini","instructions":%q,"input":[{"role":"user","content":[{"type":"input_text","text":%q}]},{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":%q}]}`,
+			"input.0.content.0.text", "input.2.output", "instructions", `{"id":"resp_1","object":"response","model":"gpt-4o-mini","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`, constant.ChannelTypeOpenAI},
+		{"claude", "/v1/messages",
+			`{"model":"gpt-4o-mini","max_tokens":32,"system":%q,"messages":[{"role":"user","content":%q},{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":%q}]}]}`,
+			"messages.0.content", "messages.2.content.0.content", "system", `{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o-mini","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`, constant.ChannelTypeAnthropic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRelayHarness(t)
+			api, admin, _ := newConversationAdminAPI(t, h)
+			channel := h.newChannel(tc.channel, "upstream-test-key")
+			if tc.reply == "" {
+				channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+			} else {
+				h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.reply)
+				}
+			}
+			h.install(t, channel)
+			previous := operation_setting.GetConversationAuditPolicy()
+			t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+			const path = "/api/conversation-retention/audit-policy"
+			const policy = `{"version":2,"default_mode":"%s","categories":["email"],"replacement":"[PRIVATE]","final_check":"reject","astrlink_guard":{"enabled":true,"categories":["private_person","private_address","email"]}}`
+			for _, mode := range []string{"audit", "replace", "block"} {
+				t.Run(mode, func(t *testing.T) {
+					saved := conversationAPIRequest(t, api, http.MethodPut, path, admin, fmt.Sprintf(policy, mode))
+					require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+					h.upstream.reset()
+					result := h.post(t, tc.path, fmt.Sprintf(tc.body, protected, user, tool))
+					sent := h.upstream.captured()
+					if mode == "block" {
+						require.Equal(t, http.StatusBadRequest, result.status, result.body)
+						require.Empty(t, sent)
+					} else {
+						require.Equal(t, http.StatusOK, result.status, result.body)
+						require.Len(t, sent, 1)
+						assert.Contains(t, gjson.Get(sent[0].Body, tc.instructionPath).String(), protected)
+						u, v := user, tool
+						if mode == "replace" {
+							u, v = "🚀 请联系"+mask+"，邮箱 "+mask+"。", "收货地址："+mask+"。"
+						}
+						assert.Equal(t, u, gjson.Get(sent[0].Body, tc.userPath).String())
+						assert.Equal(t, v, gjson.Get(sent[0].Body, tc.toolPath).String())
+					}
+					detail := latestConversationAuditDetail(t, api, admin)
+					nameRange := detail.Get(`input.#(role=="user").ranges.#(category=="private_person")`)
+					require.True(t, nameRange.Exists(), "model matches should locate the retained user text")
+					assert.EqualValues(t, 6, nameRange.Get("start").Int())
+					assert.EqualValues(t, 8, nameRange.Get("end").Int())
+					audit := detail.Get("audit")
+					assert.False(t, audit.Get("inspection_failed").Bool(), audit.Raw)
+					assert.Equal(t, "astrlink_guard", audit.Get(`findings.#(category=="private_person").source`).String(), audit.Raw)
+					assert.Equal(t, "astrlink_guard", audit.Get(`findings.#(category=="private_address").source`).String(), audit.Raw)
+					assert.True(t, audit.Get(`findings.#(rule=="astrlink-guard:email")`).Exists(), audit.Raw)
+					assert.False(t, audit.Get(`findings.#(rule=="email")`).Exists(), audit.Raw)
+					stats := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=local_model&period=all&category=email", admin, "")
+					require.Equal(t, http.StatusOK, stats.Code, stats.Body.String())
+					require.Equal(t, detail.Get("id").Int(), gjson.GetBytes(stats.Body.Bytes(), "data.requests.0.record_id").Int())
+					assert.EqualValues(t, 1, gjson.GetBytes(stats.Body.Bytes(), "data.requests.0.hit_count").Int())
+				})
+			}
+		})
+	}
+	t.Run("channel override and retry select the effective model policy", func(t *testing.T) {
+		h := newRelayHarness(t)
+		api, admin, _ := newConversationAdminAPI(t, h)
+		previous, retries := operation_setting.GetConversationAuditPolicy(), common.RetryTimes
+		t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous); common.RetryTimes = retries })
+		common.RetryTimes = 1
+		primary := h.newChannel(constant.ChannelTypeOpenAI, "primary-test-key")
+		priority := int64(10)
+		primary.Priority = &priority
+		override := `{"messages":[{"role":"user","content":"请联系李雷核对结果。"}]}`
+		primary.ParamOverride = &override
+		h.install(t, primary)
+		backup := h.newChannel(constant.ChannelTypeOpenAI, "backup-test-key")
+		require.NoError(t, backup.Insert())
+		model.InitChannelCache()
+		policy := fmt.Sprintf(`{"version":2,"default_mode":"audit","categories":[],"replacement":"[PRIVATE]","final_check":"reject","exceptions":[{"scope":"channel","value":"%d","mode":"replace"}],"astrlink_guard":{"enabled":true,"categories":["private_person"]}}`, primary.Id)
+		saved := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, policy)
+		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+		h.upstream.respond = func(w http.ResponseWriter, attempt int, req capturedRequest) {
+			if attempt == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, `{"error":{"message":"unavailable","type":"upstream_error"}}`)
+				return
+			}
+			writeChat(w, req)
+		}
+		result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "请联系张伟", 1))
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		sent := h.upstream.captured()
+		require.Len(t, sent, 2)
+		assert.Equal(t, "请联系[PRIVATE]核对结果。", gjson.Get(sent[0].Body, "messages.0.content").String())
+		assert.Equal(t, "请联系张伟", gjson.Get(sent[1].Body, "messages.0.content").String())
+		attempts := latestConversationAuditDetail(t, api, admin).Get("audit.attempts").Array()
+		require.Len(t, attempts, 2)
+		assert.Equal(t, "astrlink_guard", attempts[0].Get(`findings.#(action=="replaced").source`).String())
+		assert.Equal(t, "audit", attempts[1].Get("mode").String())
+	})
+}
+
+func TestAstrLinkGuardUnavailableThroughRelay(t *testing.T) {
+	t.Setenv("ASTRLINK_GUARD_HOME", t.TempDir())
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	const path = "/api/conversation-retention/audit-policy"
+	const policy = `{"version":2,"default_mode":"%s","categories":["email"],"replacement":"[PRIVATE]","final_check":"reject","astrlink_guard":{"enabled":true,"categories":["private_person"]}}`
+	t.Run("older settings form preserves the detector", func(t *testing.T) {
+		saved := conversationAPIRequest(t, api, http.MethodPut, path, admin, fmt.Sprintf(policy, "audit"))
+		require.Equal(t, http.StatusOK, saved.Code)
+		legacy, err := sjson.Delete(fmt.Sprintf(policy, "off"), "astrlink_guard")
+		require.NoError(t, err)
+		saved = conversationAPIRequest(t, api, http.MethodPut, path, admin, legacy)
+		require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+		stored := conversationAPIRequest(t, api, http.MethodGet, path, admin, "")
+		assert.True(t, gjson.GetBytes(stored.Body.Bytes(), "data.astrlink_guard.enabled").Bool())
+		assert.JSONEq(t, `["private_person"]`, gjson.GetBytes(stored.Body.Bytes(), "data.astrlink_guard.categories").Raw)
+	})
+	raw := strings.Replace(relayTestBody, "hello there", "send to help@example.org", 1)
+	for _, mode := range []string{"audit", "block", "replace", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			saved := conversationAPIRequest(t, api, http.MethodPut, path, admin, fmt.Sprintf(policy, mode))
+			require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+			h.upstream.reset()
+			result := h.post(t, "/v1/chat/completions", raw)
+			if mode == "off" {
+				require.Equal(t, http.StatusOK, result.status, result.body)
+				require.Len(t, h.upstream.captured(), 1)
+				return
+			}
+			audit := latestConversationAuditDetail(t, api, admin).Get("audit")
+			require.True(t, audit.Get("inspection_failed").Bool(), audit.Raw)
+			if mode == "audit" {
+				require.Equal(t, http.StatusOK, result.status, result.body)
+				sent := h.upstream.captured()
+				require.Len(t, sent, 1)
+				assert.Contains(t, sent[0].Body, "help@example.org")
+				assert.Empty(t, audit.Get("matched_categories").Array(), "a failed model cannot fall back to email rules")
+			} else {
+				assert.GreaterOrEqual(t, result.status, 400)
+				assert.Empty(t, h.upstream.captured())
+			}
+		})
+	}
+}
+
 func TestConversationAuditSensitiveDataCategories(t *testing.T) {
 	h := newRelayHarness(t)
 	api, adminToken, _ := newConversationAdminAPI(t, h)
@@ -577,23 +866,21 @@ func TestConversationAuditSensitiveDataCategories(t *testing.T) {
 	require.Equal(t, http.StatusOK, initial.Code, initial.Body.String())
 	policy := gjson.GetBytes(initial.Body.Bytes(), "data").Raw
 	t.Cleanup(func() {
-		response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
-		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		res := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, policy)
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
 	})
-	response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, `{"default_mode":"replace","groups":{},"rules":[{"name":"service-token","pattern":"SVC-[A-F0-9]{8}","category":"api_key"},{"name":"report-number","pattern":"RPT-[0-9]{4}","category":"custom"}]}`)
-	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	const draft = `{"version":2,"detector":"regex","regex_source":"%s","default_mode":"replace","categories":["phone","email","id_card","bank_card","api_key","password","ip"],"replacement":"[REDACTED]","final_check":"reject","rules":[{"name":"service-token","pattern":"SVC-[A-F0-9]{8}","category":"api_key"},{"name":"report-number","pattern":"RPT-[0-9]{4}","category":"custom"}]}`
 
 	// Only the synthetic value should change. Its label, delimiters and neighbouring text stay intact.
-	pairs := []struct {
+	type sample struct {
 		category, input, sensitive string
-	}{
+	}
+	builtin := []sample{
 		{"phone", "13800138000 alongside ORD-830012", "13800138000"},
 		{"email", "case@example.test alongside case-user", "case@example.test"},
 		{"id_card", "11010519491231002X alongside INV-110105194912310020", "11010519491231002X"},
 		{"bank_card", "4111111111111111 alongside TX-4111111111111112", "4111111111111111"},
 		{"api_key", "sk-proj-abc123DEF456ghi789JKL0 alongside release-v2.13.4", "sk-proj-abc123DEF456ghi789JKL0"},
-		{"api_key", "SVC-ABCD1234 alongside SVC-public", "SVC-ABCD1234"},
-		{"custom", "RPT-4217 alongside TICKET-4217", "RPT-4217"},
 		{"password", "服务器密码：演示@42!；请核对配置。", "演示@42!"},
 		{"password", "服务器密码：“演示 口令@42!”；请核对配置。", "演示 口令@42!"},
 		{"password", `{"password": "demo pass! 42", "port": 8443}`, "demo pass! 42"},
@@ -605,34 +892,49 @@ func TestConversationAuditSensitiveDataCategories(t *testing.T) {
 		{"ipv4", "direct 10.24.8.17:443", "10.24.8.17"},
 		{"", `password=[REDACTED] and {"password":"[REDACTED]"} at 09:12:16, invalid address 2001:db8::1::2`, ""},
 	}
-	messages := make([]map[string]string, 0, len(pairs))
-	for _, pair := range pairs {
-		messages = append(messages, map[string]string{"role": "user", "content": pair.input})
+	custom := []sample{
+		{"api_key", "SVC-ABCD1234 alongside SVC-public", "SVC-ABCD1234"},
+		{"custom", "RPT-4217 alongside TICKET-4217", "RPT-4217"},
 	}
-	body, err := common.Marshal(map[string]any{"model": relayTestModel, "messages": messages})
-	require.NoError(t, err)
-	result := h.post(t, "/v1/chat/completions", string(body))
-	require.Equal(t, http.StatusOK, result.status, result.body)
-	upstream := h.upstream.captured()
-	require.Len(t, upstream, 1)
-	sent := gjson.Get(upstream[0].Body, "messages").Array()
-	require.Len(t, sent, len(pairs))
-	findings := latestConversationAuditDetail(t, api, adminToken).Get("audit.findings")
-	expectedFindings := 0
-	for i, pair := range pairs {
-		path := fmt.Sprintf("/messages/%d/content", i)
-		finding := findings.Get(fmt.Sprintf(`#(path==%q)`, path))
-		if pair.sensitive == "" {
-			assert.Equal(t, pair.input, sent[i].Get("content").String())
-			assert.False(t, finding.Exists(), path)
-			continue
-		}
-		expectedFindings++
-		assert.Equal(t, strings.Replace(pair.input, pair.sensitive, "[REDACTED]", 1), sent[i].Get("content").String())
-		assert.Equal(t, pair.category, finding.Get("category").String(), path)
-		assert.EqualValues(t, 1, finding.Get("count").Int(), path)
+	for _, tc := range []struct {
+		source string
+		pairs  []sample
+	}{{"builtin", builtin}, {"custom", custom}} {
+		t.Run(tc.source, func(t *testing.T) {
+			response := conversationAPIRequest(t, api, http.MethodPut, policyURL, adminToken, fmt.Sprintf(draft, tc.source))
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			pairs := tc.pairs
+			h.upstream.reset()
+			messages := make([]map[string]string, 0, len(pairs))
+			for _, pair := range pairs {
+				messages = append(messages, map[string]string{"role": "user", "content": pair.input})
+			}
+			body, err := common.Marshal(map[string]any{"model": relayTestModel, "messages": messages})
+			require.NoError(t, err)
+			result := h.post(t, "/v1/chat/completions", string(body))
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			upstream := h.upstream.captured()
+			require.Len(t, upstream, 1)
+			sent := gjson.Get(upstream[0].Body, "messages").Array()
+			require.Len(t, sent, len(pairs))
+			findings := latestConversationAuditDetail(t, api, adminToken).Get("audit.findings")
+			expectedFindings := 0
+			for i, pair := range pairs {
+				path := fmt.Sprintf("/messages/%d/content", i)
+				finding := findings.Get(fmt.Sprintf(`#(path==%q)`, path))
+				if pair.sensitive == "" {
+					assert.Equal(t, pair.input, sent[i].Get("content").String())
+					assert.False(t, finding.Exists(), path)
+					continue
+				}
+				expectedFindings++
+				assert.Equal(t, strings.Replace(pair.input, pair.sensitive, "[REDACTED]", 1), sent[i].Get("content").String())
+				assert.Equal(t, pair.category, finding.Get("category").String(), path)
+				assert.EqualValues(t, 1, finding.Get("count").Int(), path)
+			}
+			assert.Len(t, findings.Array(), expectedFindings)
+		})
 	}
-	assert.Len(t, findings.Array(), expectedFindings)
 }
 
 func TestConversationRetentionBudgetsPreserveRelay(t *testing.T) {
@@ -770,7 +1072,7 @@ func TestConversationRetentionFailureLeavesModelResponse(t *testing.T) {
 	h := newRelayHarness(t)
 	// There are no notification recipients until after this request. Delivery
 	// and its rate limiter are exercised by the existing notification fixture.
-	require.NoError(t, model.DB.AutoMigrate(&model.ConversationRecord{}, &model.ConversationBody{}, &model.SystemTask{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ConversationRecord{}, &model.ConversationBody{}, &model.ConversationHit{}, &model.SystemTask{}))
 	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
 	const failure = "retention:test-storage-failure"
 	require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register(failure, func(tx *gorm.DB) {
@@ -989,7 +1291,7 @@ func TestConversationAuditSettingsCommitPolicyAndRetentionTogether(t *testing.T)
 		require.NoError(t, operation_setting.LoadConversationAuditPolicy(string(previousAudit)))
 	})
 	const path = "/api/conversation-retention/audit-settings"
-	const valid = `{"policy":{"version":2,"default_mode":"off","categories":[],"rules":[],"mask_replies":true,"final_check":"reject","replacement":"[MASK]","exceptions":[{"scope":"channel","value":"10","mode":"block"}]},"retention":{"retention_days":40,"body_retention_days":8}}`
+	const valid = `{"policy":{"version":2,"detector":"regex","regex_source":"builtin","default_mode":"off","categories":[],"rules":[],"mask_replies":true,"final_check":"reject","replacement":"[MASK]","exceptions":[{"scope":"channel","value":"10","mode":"block"}]},"retention":{"retention_days":40,"body_retention_days":8}}`
 	response := conversationAPIRequest(t, api, http.MethodPut, path, adminToken, valid)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var envelope struct {
@@ -1292,6 +1594,9 @@ func TestConversationModelSuggestionsUseRetainedModelsAndRequireAdmin(t *testing
 	token := &model.UserAccessToken{Name: "retention-scope-test", TokenHash: model.AccessTokenFingerprint(pat), TokenHint: model.AccessTokenHint(pat)}
 	require.NoError(t, token.SetScopes([]string{"log:read"}))
 	require.NoError(t, model.CreateUserAccessToken(admin.Id, token, service.AccessTokenMaxPerUser))
+	preview := conversationAPIRequest(t, api, http.MethodPost, "/api/conversation-retention/audit-policy/preview", pat, "{}")
+	require.Equal(t, http.StatusForbidden, preview.Code)
+	assert.Contains(t, preview.Body.String(), "AUTH_SESSION_REQUIRED")
 	for _, path := range []string{endpoint, "/api/conversation-retention/records", "/api/conversation-retention/privacy-hits", "/api/conversation-retention/sessions/" + strings.Repeat("a", 64) + "/privacy-hits"} {
 		assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, path, pat, "").Code, path)
 	}
@@ -1465,4 +1770,429 @@ func TestConversationClientSignalsThroughRelay(t *testing.T) {
 		require.NoError(t, common.Unmarshal(detail.Body.Bytes(), &got))
 		assert.Equal(t, tc.purpose, got.Data.Purpose)
 	}
+}
+
+func TestConversationAuditDraftPreview(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, user := newConversationAdminAPI(t, h)
+	const path = "/api/conversation-retention/audit-policy/preview"
+	const draft = `{"policy":{"version":2,"detector":"regex","regex_source":"builtin","default_mode":"replace","categories":["email","phone"],"rules":[],"replacement":"[private]","final_check":"reject","allowlist":[{"type":"exact","value":"team@example.com"}],"exceptions":[{"scope":"account_group","value":"external","mode":"block"}]},"text":"team@example.com 13800000000","context":{}}`
+	previous := operation_setting.GetConversationAuditPolicy()
+	require.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodPost, path, user, draft).Code)
+	preview := func(payload string) gjson.Result {
+		t.Helper()
+		res := conversationAPIRequest(t, api, http.MethodPost, path, admin, payload)
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		return gjson.GetBytes(res.Body.Bytes(), "data")
+	}
+	result := preview(draft)
+	assert.Equal(t, "team@example.com [private]", result.Get("output").String())
+	assert.Equal(t, "replace", result.Get("disposition").String())
+	matches := result.Get("matches").Array()
+	require.Len(t, matches, 2)
+	assert.Equal(t, "exact", matches[0].Get("allowlist_type").String())
+	assert.Equal(t, "builtin", matches[1].Get("source").String())
+	assert.EqualValues(t, 17, matches[1].Get("start").Int())
+	blocked, err := sjson.Set(draft, "context.account_group", "external")
+	require.NoError(t, err)
+	result = preview(blocked)
+	assert.Equal(t, "reject", result.Get("disposition").String())
+	assert.Equal(t, "external", result.Get("matched_exceptions.0.value").String())
+	assert.False(t, result.Get("output").Exists())
+	exemptOnly, err := sjson.Set(blocked, "text", "team@example.com")
+	require.NoError(t, err)
+	result = preview(exemptOnly)
+	assert.Equal(t, "pass", result.Get("disposition").String())
+	assert.Equal(t, "team@example.com", result.Get("output").String())
+	unsafeReplacement, err := sjson.Set(draft, "policy.replacement", "13800000000")
+	require.NoError(t, err)
+	result = preview(unsafeReplacement)
+	assert.Equal(t, "reject", result.Get("disposition").String())
+	assert.False(t, result.Get("output").Exists())
+	t.Setenv("ASTRLINK_GUARD_HOME", t.TempDir())
+	modelDraft, err := sjson.Set(draft, "policy.detector", "local_model")
+	require.NoError(t, err)
+	for _, mode := range []string{"audit", "block", "replace"} {
+		scoped, err := sjson.Set(modelDraft, "policy.default_mode", mode)
+		require.NoError(t, err)
+		result = preview(scoped)
+		assert.True(t, result.Get("inspection_failed").Bool(), mode)
+		if mode == "audit" {
+			assert.Equal(t, "pass", result.Get("disposition").String())
+			assert.Equal(t, "team@example.com 13800000000", result.Get("output").String())
+		} else {
+			assert.Equal(t, "reject", result.Get("disposition").String())
+			assert.False(t, result.Get("output").Exists())
+		}
+	}
+	assert.Same(t, previous, operation_setting.GetConversationAuditPolicy())
+	assert.Empty(t, h.upstream.captured())
+	listed := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/records", admin, "")
+	assert.EqualValues(t, 0, gjson.GetBytes(listed.Body.Bytes(), "data.total").Int())
+}
+
+func TestConversationAuditCustomRuleTypes(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	const path = "/api/conversation-retention/audit-policy/preview"
+	const draft = `{"policy":{"version":2,"detector":"regex","regex_source":"custom","default_mode":"replace","categories":[],"rule_types":{"custom":true,"api_key":true,"custom:员工编号":true},"rules":[{"name":"正式","category":"custom:员工编号","pattern":"EMP-[0-9]+"},{"name":"外包","category":"custom:员工编号","pattern":"EXT-[0-9]+"}],"replacement":"[REDACTED]","final_check":"reject"},"text":"EMP-123 EXT-456","context":{}}`
+	preview := func(payload string) gjson.Result {
+		t.Helper()
+		response := conversationAPIRequest(t, api, http.MethodPost, path, admin, payload)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		return gjson.GetBytes(response.Body.Bytes(), "data")
+	}
+	result := preview(draft)
+	assert.Equal(t, "[REDACTED] [REDACTED]", result.Get("output").String())
+	assert.Equal(t, []string{"custom:员工编号", "custom:员工编号"}, []string{result.Get("matches.0.category").String(), result.Get("matches.1.category").String()})
+	disabled, err := sjson.Set(draft, "policy.rule_types.custom:员工编号", false)
+	require.NoError(t, err)
+	result = preview(disabled)
+	assert.Equal(t, "EMP-123 EXT-456", result.Get("output").String())
+	assert.Empty(t, result.Get("matches").Array())
+}
+
+func TestConversationCustomTypeStatisticsThroughRelay(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, user := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeGemini, "upstream-test-key"))
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`)
+	}
+	const statsPath = "/api/conversation-retention/rule-type-stats"
+	const policyPath = "/api/conversation-retention/audit-policy"
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	const policy = `{"version":2,"detector":"regex","regex_source":"custom","default_mode":"audit","categories":[],"replacement":"[REDACTED]","final_check":"reject","rule_types":{"custom:员工编号":true,"custom:项目":true},"rules":[{"name":"正式","category":"custom:员工编号","pattern":"EMP-[0-9]+"},{"name":"外包","category":"custom:员工编号","pattern":"EXT-[0-9]+"},{"name":"员工通用","category":"custom:员工编号","pattern":"EMP-[0-9]+"}]}`
+	save := func(p string) {
+		t.Helper()
+		r := conversationAPIRequest(t, api, http.MethodPut, policyPath, admin, p)
+		require.Equal(t, http.StatusOK, r.Code, r.Body.String())
+	}
+	save(policy)
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, statsPath, user, "").Code)
+	read := func() gjson.Result {
+		t.Helper()
+		r := conversationAPIRequest(t, api, http.MethodGet, statsPath+"?category="+url.QueryEscape("custom:员工编号"), admin, "")
+		require.Equal(t, http.StatusOK, r.Code, r.Body.String())
+		return gjson.GetBytes(r.Body.Bytes(), "data")
+	}
+	assert.Zero(t, read().Get("total").Int())
+	post := h.post(t, "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"EMP-123 EXT-456 EMP-123"}]}`, relayTestModel))
+	require.Equal(t, http.StatusOK, post.status, post.body)
+	latestConversationAuditDetail(t, api, admin)
+	changed, err := sjson.Set(policy, "rules.0.category", "custom:项目")
+	require.NoError(t, err)
+	changed, err = sjson.Set(changed, "rule_types.custom:员工编号", false)
+	require.NoError(t, err)
+	save(changed)
+	result := read()
+	employee := result.Get(`types.#(category=="custom:员工编号")`)
+	assert.EqualValues(t, 1, employee.Get("request_count").Int())
+	assert.EqualValues(t, 3, employee.Get("hit_count").Int())
+	assert.EqualValues(t, 3, employee.Get("rule_count").Int())
+	assert.EqualValues(t, 2, result.Get(`rules.#(name=="正式").hit_count`).Int())
+	assert.EqualValues(t, 1, result.Get(`rules.#(name=="员工通用").request_count`).Int())
+	assert.EqualValues(t, 1, result.Get("total").Int())
+	assert.EqualValues(t, 3, result.Get("requests.0.hit_count").Int())
+	assert.NotEmpty(t, result.Get("requests.0.request_id").String())
+	assert.Zero(t, result.Get(`types.#(category=="custom:项目").request_count`).Int())
+	assert.NotContains(t, result.Raw, "EMP-123")
+
+	block, err := sjson.Set(policy, "default_mode", "block")
+	require.NoError(t, err)
+	save(block)
+	contentType, body := multipartRequest(t, map[string]string{"model": relayTestModel, "prompt": "draw a card"},
+		formFile{field: "image", filename: "card.png", contentType: "image/png", content: []byte("test-image")},
+		formFile{field: "attachment", filename: "first.txt", contentType: "text/plain", content: []byte("EMP-123")},
+		formFile{field: "attachment", filename: "second.txt", contentType: "text/plain", content: []byte("EMP-123")})
+	edited := h.send(t, "/v1/images/edits", contentType, body)
+	require.GreaterOrEqual(t, edited.status, http.StatusBadRequest, edited.body)
+	updated := read()
+	assert.EqualValues(t, 2, updated.Get("total").Int())
+	assert.EqualValues(t, 5, updated.Get(`types.#(category=="custom:员工编号").hit_count`).Int())
+	cleared, err := sjson.Set(policy, "rules", []operation_setting.ConversationAuditRule{})
+	require.NoError(t, err)
+	cleared, err = sjson.Set(cleared, "rule_types", map[string]bool{})
+	require.NoError(t, err)
+	save(cleared)
+	history := read()
+	assert.EqualValues(t, 5, history.Get(`types.#(category=="custom:员工编号").hit_count`).Int())
+	assert.EqualValues(t, 2, history.Get("total").Int())
+	assert.False(t, history.Get(`types.#(category=="custom:项目")`).Exists())
+}
+
+func TestLegacyProfileHitsInStatistics(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	prior := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(prior) })
+	const legacy = `{"version":1,"default_mode":"audit","rules":[],"profiles":[{"id":"office","name":"Office","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"Employee number","pattern":"EMP-[0-9]+","replacement":"[STAFF]"}],"finalCheck":"off"}}]}`
+	for i, tc := range []struct {
+		mode           string
+		siteRules      []operation_setting.ConversationAuditRule
+		profilePattern string
+		input          string
+		totalHits      int
+		employeeHits   int
+	}{
+		{"audit", []operation_setting.ConversationAuditRule{}, "EMP-[0-9]+", "EMP-123 EMP-456 qa@example.org", 2, 2},
+		{"audit", []operation_setting.ConversationAuditRule{{Name: "Employee number", Pattern: "EMP-[0-9]+", Category: "custom"}}, "EMP-[0-9]+", "EMP-123 EMP-456", 4, 4},
+		{"audit", []operation_setting.ConversationAuditRule{{Name: "Project", Pattern: "PRJ-[0-9]+", Category: "custom"}}, "EMP-[0-9]+", "EMP-123 EMP-456 PRJ-7", 7, 6},
+		{"audit", []operation_setting.ConversationAuditRule{{Name: "Site number", Pattern: "(?<=site )EMP-[0-9]+", Category: "custom"}}, "(?<=office )EMP-[0-9]+", "site EMP-123 office EMP-123", 9, 7},
+		{"replace", []operation_setting.ConversationAuditRule{{Name: "Site number", Pattern: "(?<=site )EMP-[0-9]+", Category: "custom"}}, "(?<=office )EMP-[0-9]+", "site EMP-123 office EMP-123", 11, 8},
+	} {
+		policy, err := sjson.Set(legacy, "rules", tc.siteRules)
+		require.NoError(t, err)
+		policy, err = sjson.Set(policy, "default_mode", tc.mode)
+		require.NoError(t, err)
+		policy, err = sjson.Set(policy, "profiles.0.config.rules.0.pattern", tc.profilePattern)
+		require.NoError(t, err)
+		require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: policy}))
+		result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", tc.input, 1))
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		evidence := latestConversationAuditDetail(t, api, admin).Get("audit.findings")
+		require.True(t, evidence.Get(`#(rule=="Employee number")`).Exists())
+		for _, source := range []string{"all", "custom"} {
+			reply := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source="+source+"&period=all&category=custom", admin, "")
+			require.Equal(t, http.StatusOK, reply.Code)
+			stats := gjson.GetBytes(reply.Body.Bytes(), "data")
+			require.EqualValues(t, i+1, stats.Get("total").Int(), source)
+			assert.EqualValues(t, tc.totalHits, stats.Get(`types.#(category=="custom").hit_count`).Int())
+			assert.EqualValues(t, tc.employeeHits, stats.Get(`rules.#(name=="Employee number").hit_count`).Int())
+		}
+	}
+	t.Run("two old profiles replace different copies of the same value", func(t *testing.T) {
+		const two = `{"version":1,"default_mode":"audit","profiles":[{"id":"site","name":"Site","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"Site number","pattern":"(?<=site )EMP-[0-9]+"}],"finalCheck":"off"}},{"id":"office","name":"Office","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"Office number","pattern":"(?<=office )EMP-[0-9]+"}],"finalCheck":"off"}}]}`
+		require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: two}))
+		result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "site EMP-123 office EMP-123", 1))
+		require.Equal(t, http.StatusOK, result.status)
+		evidence := latestConversationAuditDetail(t, api, admin).Get("audit.findings")
+		require.True(t, evidence.Get(`#(rule=="Site number")`).Exists())
+		require.True(t, evidence.Get(`#(rule=="Office number")`).Exists())
+		reply := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all&category=custom", admin, "")
+		require.Equal(t, http.StatusOK, reply.Code)
+		assert.EqualValues(t, 2, gjson.GetBytes(reply.Body.Bytes(), "data.requests.0.hit_count").Int())
+	})
+	t.Run("earlier email replacements preserve the locations of employee numbers", func(t *testing.T) {
+		const policy = `{"version":1,"default_mode":"audit","rules":[{"name":"Site number","pattern":"(?<=site )EMP-[0-9]+","category":"custom"}],"profiles":[{"id":"office","name":"Office","enabled":true,"global":true,"config":{"categories":["email"],"rules":[{"id":"Office number","pattern":"(?<=office )EMP-[0-9]+"}],"finalCheck":"off"}}]}`
+		msg := "first@example.org site EMP-123 office EMP-123 last@example.org"
+		separate := strings.Replace(policy, `"profiles":[`, `"profiles":[{"id":"mail","name":"Mail","enabled":true,"global":true,"config":{"categories":["email"],"finalCheck":"off"}},`, 1)
+		for _, tc := range []struct{ policy, body string }{
+			{policy, strings.Replace(relayTestBody, "hello there", msg, 1)},
+			{separate, strings.Replace(relayTestBody, "hello there", msg, 1)},
+			{separate, fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"site EMP-123 office EMP-123"},{"role":"user","content":"qa@example.org"}]}`, relayTestModel)},
+		} {
+			require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: tc.policy}))
+			result := h.post(t, "/v1/chat/completions", tc.body)
+			require.Equal(t, http.StatusOK, result.status)
+			latestConversationAuditDetail(t, api, admin)
+			reply := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all&category=custom", admin, "")
+			require.Equal(t, http.StatusOK, reply.Code)
+			assert.EqualValues(t, 2, gjson.GetBytes(reply.Body.Bytes(), "data.requests.0.hit_count").Int())
+		}
+	})
+}
+
+func TestLegacyProfileCountsMatchesIntroducedBeforeSending(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key")
+	override := `{"messages":[{"role":"user","content":"Review EMP-123 and EMP-456"}]}`
+	channel.ParamOverride = &override
+	h.install(t, channel)
+	prior := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(prior) })
+	const policy = `{"version":1,"default_mode":"audit","rules":[],"profiles":[{"id":"office","name":"Office","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"Employee number","pattern":"EMP-[0-9]+"}],"finalCheck":"reject"}}]}`
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: policy}))
+	result := h.post(t, "/v1/chat/completions", relayTestBody)
+	require.GreaterOrEqual(t, result.status, http.StatusBadRequest)
+	require.Empty(t, h.upstream.captured())
+	require.True(t, latestConversationAuditDetail(t, api, admin).Get(`audit.findings.#(path=="egress")`).Exists())
+	reply := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all&category=custom", admin, "")
+	require.Equal(t, http.StatusOK, reply.Code)
+	stats := gjson.GetBytes(reply.Body.Bytes(), "data")
+	assert.EqualValues(t, 1, stats.Get("total").Int())
+	assert.EqualValues(t, 2, stats.Get("requests.0.hit_count").Int())
+	assert.EqualValues(t, 2, stats.Get(`rules.#(name=="Employee number").hit_count`).Int())
+}
+
+func TestLegacyProfileStatisticsAfterInsertingSystemPrompt(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key")
+	channel.SetSetting(dto.ChannelSettings{SystemPrompt: "Use short sentences."})
+	h.install(t, channel)
+	prior := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(prior) })
+	const policy = `{"version":1,"default_mode":"audit","profiles":[{"id":"office","name":"Office","enabled":true,"global":true,"config":{"categories":[],"rules":[{"id":"Employee number","pattern":"EMP-[0-9]+"}],"finalCheck":"off"}}]}`
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: policy}))
+	result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "Mail qa@example.org", 1))
+	require.Equal(t, http.StatusOK, result.status)
+	sent := h.upstream.captured()
+	require.Len(t, sent, 1)
+	require.Equal(t, "Mail qa@example.org", gjson.Get(sent[0].Body, "messages.1.content").String())
+	latestConversationAuditDetail(t, api, admin)
+	reply := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all&category=email", admin, "")
+	require.Equal(t, http.StatusOK, reply.Code)
+	assert.EqualValues(t, 1, gjson.GetBytes(reply.Body.Bytes(), "data.requests.0.hit_count").Int())
+
+	channelOnly, err := sjson.Set(policy, "profiles.0.global", false)
+	require.NoError(t, err)
+	channelOnly, err = sjson.Set(channelOnly, "profiles.0.channels", []int{channel.Id})
+	require.NoError(t, err)
+	channelOnly, err = sjson.Set(channelOnly, "profiles.0.config.categories", []string{"email"})
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: channelOnly}))
+	h.upstream.reset()
+	result = h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "Mail qa@example.org", 1))
+	require.Equal(t, http.StatusOK, result.status)
+	sent = h.upstream.captured()
+	require.Len(t, sent, 1)
+	require.Equal(t, "Mail [REDACTED]", gjson.Get(sent[0].Body, "messages.1.content").String())
+	latestConversationAuditDetail(t, api, admin)
+	reply = conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all&category=email", admin, "")
+	require.Equal(t, http.StatusOK, reply.Code)
+	assert.EqualValues(t, 1, gjson.GetBytes(reply.Body.Bytes(), "data.requests.0.hit_count").Int())
+
+	channelOnly, err = sjson.Set(channelOnly, "rules", []operation_setting.ConversationAuditRule{{Name: "Site number", Pattern: "(?<=site )EMP-[0-9]+", Category: "custom"}})
+	require.NoError(t, err)
+	channelOnly, err = sjson.Set(channelOnly, "profiles.0.config.rules.0.pattern", "(?<=office )EMP-[0-9]+")
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.ConversationAuditPolicyOption: channelOnly}))
+	result = h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "site EMP-123 office EMP-123", 1))
+	require.Equal(t, http.StatusOK, result.status)
+	latestConversationAuditDetail(t, api, admin)
+	reply = conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all&category=custom", admin, "")
+	require.Equal(t, http.StatusOK, reply.Code)
+	assert.EqualValues(t, 2, gjson.GetBytes(reply.Body.Bytes(), "data.requests.0.hit_count").Int())
+}
+
+func TestConversationHitStatisticsThroughRelay(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, user := newConversationAdminAPI(t, h)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key"))
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	const stats = "/api/conversation-retention/rule-type-stats?source=builtin&period=all&category=email"
+	policy := `{"version":2,"detector":"regex","regex_source":"builtin","default_mode":"audit","categories":["email"],"replacement":"[PRIVATE]","final_check":"reject","allowlist":[{"type":"exact","value":"public@example.org"}]}`
+	saved := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, policy)
+	require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+	result := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "Contact demo@example.org or demo@example.org, copy public@example.org", 1))
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	record := latestConversationAuditDetail(t, api, admin)
+	reply := conversationAPIRequest(t, api, http.MethodGet, stats, admin, "")
+	require.Equal(t, http.StatusOK, reply.Code, reply.Body.String())
+	data := gjson.GetBytes(reply.Body.Bytes(), "data")
+	require.EqualValues(t, 1, data.Get("total").Int(), data.Raw)
+	assert.EqualValues(t, 2, data.Get("requests.0.hit_count").Int())
+	assert.Equal(t, record.Get("id").Int(), data.Get("requests.0.record_id").Int())
+	assert.Contains(t, data.Get("requests.0.title").String(), "Contact")
+	assert.NotContains(t, data.Raw, "demo@example.org")
+	assert.Equal(t, "observed", data.Get("requests.0.action").String())
+	assert.Equal(t, http.StatusForbidden, conversationAPIRequest(t, api, http.MethodGet, stats, user, "").Code)
+	custom := conversationAPIRequest(t, api, http.MethodGet, strings.Replace(stats, "source=builtin", "source=custom", 1), admin, "")
+	assert.Zero(t, gjson.GetBytes(custom.Body.Bytes(), "data.total").Int())
+	legacy, err := operation_setting.ParseConversationAuditPolicy(`{"version":1,"default_mode":"audit","groups":{},"rules":[{"name":"Staff","category":"custom","pattern":"EMP-[0-9]+"}]}`)
+	require.NoError(t, err)
+	operation_setting.SetConversationAuditPolicy(legacy)
+	result = h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "Ask legacy@example.org about EMP-314", 1))
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	latestConversationAuditDetail(t, api, admin)
+	for _, tc := range []struct {
+		source, category string
+		total            int64
+	}{{"builtin", "email", 2}, {"custom", "custom", 1}} {
+		reply = conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?period=all&source="+tc.source+"&category="+tc.category, admin, "")
+		require.Equal(t, tc.total, gjson.GetBytes(reply.Body.Bytes(), "data.total").Int(), tc.source)
+	}
+	all := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=all&period=all", admin, "")
+	require.Equal(t, http.StatusOK, all.Code, all.Body.String())
+	overview := gjson.GetBytes(all.Body.Bytes(), "data")
+	assert.EqualValues(t, 2, overview.Get("request_count").Int(), "the second request matches both sources")
+	assert.EqualValues(t, 2, overview.Get(`types.#(category=="email").request_count`).Int())
+	assert.EqualValues(t, 1, overview.Get(`types.#(category=="custom").request_count`).Int())
+}
+
+func TestConversationReintroducedMatchThroughRelay(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "upstream-test-key")
+	override := `{"messages":[{"role":"user","content":"Contact [MASK]"},{"role":"user","content":"Notify again at qa@example.org"}]}`
+	priority := int64(10)
+	channel.Priority = &priority
+	channel.ParamOverride = &override
+	h.install(t, channel)
+	backup := h.newChannel(constant.ChannelTypeOpenAI, "backup-test-key")
+	second := `{"messages":[{"role":"user","content":"Contact [MASK]"},{"role":"user","content":"No address here"},{"role":"user","content":"Notify again at qa@example.org"}]}`
+	backup.ParamOverride = &second
+	require.NoError(t, backup.Insert())
+	model.InitChannelCache()
+	retries := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = retries })
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, req capturedRequest) {
+		if attempt == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":{"message":"unavailable","type":"upstream_error"}}`)
+			return
+		}
+		writeChat(w, req)
+	}
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	saved := conversationAPIRequest(t, api, http.MethodPut, "/api/conversation-retention/audit-policy", admin, `{"version":2,"detector":"regex","regex_source":"builtin","default_mode":"replace","categories":["email"],"replacement":"[MASK]","final_check":"reject"}`)
+	require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+	res := h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "Contact qa@example.org", 1))
+	require.Equal(t, http.StatusOK, res.status, res.body)
+	latestConversationAuditDetail(t, api, admin)
+	q := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=builtin&period=all&category=email", admin, "")
+	require.Len(t, h.upstream.captured(), 2)
+	assert.EqualValues(t, 3, gjson.GetBytes(q.Body.Bytes(), "data.requests.0.hit_count").Int())
+	assert.Empty(t, gjson.GetBytes(q.Body.Bytes(), "data.requests.0.title").String(), "some matches cannot be located in the retained input")
+	q = conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats?source=builtin&start_timestamp=0&end_timestamp=0&category=email", admin, "")
+	require.Equal(t, http.StatusOK, q.Code)
+	assert.Zero(t, gjson.GetBytes(q.Body.Bytes(), "data.total").Int())
+}
+
+func TestConversationRuleTypesCanBeEmpty(t *testing.T) {
+	h := newRelayHarness(t)
+	api, admin, _ := newConversationAdminAPI(t, h)
+	previous := operation_setting.GetConversationAuditPolicy()
+	t.Cleanup(func() { operation_setting.SetConversationAuditPolicy(previous) })
+	const path = "/api/conversation-retention/audit-policy"
+	const empty = `{"version":2,"detector":"regex","regex_source":"custom","default_mode":"replace","categories":[],"replacement":"[MASK]","final_check":"reject","rules":[]}`
+	put := func(body string) gjson.Result {
+		t.Helper()
+		res := conversationAPIRequest(t, api, http.MethodPut, path, admin, body)
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		return gjson.GetBytes(res.Body.Bytes(), "data")
+	}
+	put(empty)
+	stats := conversationAPIRequest(t, api, http.MethodGet, "/api/conversation-retention/rule-type-stats", admin, "")
+	require.Equal(t, http.StatusOK, stats.Code, stats.Body.String())
+	assert.Empty(t, gjson.GetBytes(stats.Body.Bytes(), "data.types").Array())
+	legacy, err := sjson.Set(empty, "rules", []operation_setting.ConversationAuditRule{{Name: "Token", Category: "api_key", Pattern: "SVC-[0-9]+"}})
+	require.NoError(t, err)
+	assert.True(t, put(legacy).Get("rule_types.api_key").Bool())
+	stored, err := sjson.Set(legacy, "rule_types", map[string]bool{"api_key": false, "custom": true, "custom:Project": true})
+	require.NoError(t, err)
+	got := put(stored)
+	assert.JSONEq(t, `{"api_key":false,"custom:Project":true}`, got.Get("rule_types").Raw)
+	got = put(legacy)
+	assert.JSONEq(t, `{"api_key":false,"custom:Project":true}`, got.Get("rule_types").Raw)
+	cleared, err := sjson.Set(empty, "rule_types", map[string]bool{})
+	require.NoError(t, err)
+	got = put(cleared)
+	assert.Empty(t, got.Get("rules").Array())
+	assert.JSONEq(t, "{}", got.Get("rule_types").Raw)
+	res := conversationAPIRequest(t, api, http.MethodGet, path, admin, "")
+	assert.JSONEq(t, "{}", gjson.GetBytes(res.Body.Bytes(), "data.rule_types").Raw)
+	dangling, err := sjson.Set(legacy, "rule_types", map[string]bool{})
+	require.NoError(t, err)
+	res = conversationAPIRequest(t, api, http.MethodPut, path, admin, dangling)
+	assert.Equal(t, http.StatusBadRequest, res.Code)
 }

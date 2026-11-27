@@ -21,6 +21,7 @@ import { useState } from 'react'
 import { useFormContext } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
+import { StaticDataTable } from '@/components/data-table/static/static-data-table'
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import { ComboboxInput } from '@/components/ui/combobox-input'
@@ -122,75 +123,100 @@ export function ScopeExceptions() {
   )
   return (
     <div className='space-y-3'>
-      <p className='text-muted-foreground text-xs'>
-        {t(
-          'Matching exceptions override the site default. When several apply, the strictest action wins.'
-        )}
-      </p>
-      {exceptions.map((item, index) => (
-        <div
-          key={JSON.stringify([item.scope, item.value])}
-          className='flex flex-wrap items-center gap-x-2 gap-y-1 border-b pb-2'
+      <div className='flex flex-wrap items-start justify-between gap-3'>
+        <p className='text-muted-foreground max-w-prose text-sm'>
+          {t(
+            'When several settings apply, blocking takes priority, followed by replacement, recording, and no processing.'
+          )}
+        </p>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => {
+            setDraft({
+              scope: 'account_group',
+              value: '',
+              mode: form.getValues('policy.default_mode'),
+            })
+            setEditing(exceptions.length)
+          }}
         >
-          <Button
-            type='button'
-            size='sm'
-            variant='ghost'
-            className='min-w-0 flex-1 justify-start px-0 break-words whitespace-normal'
-            aria-label={t('Edit {{name}}', { name: item.value })}
-            onClick={() => {
-              setDraft(item)
-              setEditing(index)
-            }}
-          >
-            {t(privacyScopes[item.scope])} ·{' '}
-            {item.scope === 'channel'
-              ? `${channelNames.get(item.value) ?? ''} #${item.value}`.trim()
-              : item.value}
-          </Button>
-          <AuditModeField
-            label={`${t('Action')} · ${item.value}`}
-            value={item.mode}
-            onChange={(mode) =>
-              form.setValue(
-                'policy.exceptions',
-                exceptions.map((entry, i) =>
-                  i === index ? { ...entry, mode } : entry
-                )
-              )
-            }
-          />
-          <Button
-            type='button'
-            variant='ghost'
-            size='sm'
-            aria-label={t('Remove {{name}}', { name: item.value })}
-            onClick={() =>
-              form.setValue(
-                'policy.exceptions',
-                exceptions.filter((_, i) => i !== index)
-              )
-            }
-          >
-            {t('Remove')}
-          </Button>
-        </div>
-      ))}
-      <Button
-        type='button'
-        size='sm'
-        variant='outline'
-        onClick={() => {
-          setDraft({
-            scope: 'account_group',
-            value: '',
-            mode: form.getValues('policy.default_mode'),
-          })
-          setEditing(exceptions.length)
-        }}
-      >
-        {t('Add exception')}
-      </Button>
+          {t('Add exception')}
+        </Button>
+      </div>
+      <StaticDataTable
+        data={exceptions}
+        getRowKey={(item) => JSON.stringify([item.scope, item.value])}
+        emptyContent={t(
+          'No individual settings yet. All requests use the site default.'
+        )}
+        columns={[
+          {
+            id: 'scope',
+            header: t('Applies to'),
+            cell: (item) => t(privacyScopes[item.scope]),
+          },
+          {
+            id: 'value',
+            header: t('Selected item'),
+            cell: (item) =>
+              item.scope === 'channel'
+                ? `${channelNames.get(item.value) ?? ''} #${item.value}`.trim()
+                : item.value,
+          },
+          {
+            id: 'mode',
+            header: t('Handling action'),
+            cell: (item, index) => (
+              <AuditModeField
+                label={`${t('Handling action')} · ${item.value}`}
+                value={item.mode}
+                onChange={(mode) =>
+                  form.setValue(`policy.exceptions.${index}.mode`, mode, {
+                    shouldDirty: true,
+                  })
+                }
+              />
+            ),
+          },
+          {
+            id: 'actions',
+            header: <span className='sr-only'>{t('Actions')}</span>,
+            cell: (item, index) => (
+              <div className='flex justify-end gap-2'>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  aria-label={t('Edit {{name}}', { name: item.value })}
+                  onClick={() => {
+                    setDraft(item)
+                    setEditing(index)
+                  }}
+                >
+                  {t('Edit')}
+                </Button>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  aria-label={t('Remove {{name}}', { name: item.value })}
+                  onClick={() =>
+                    form.setValue(
+                      'policy.exceptions',
+                      exceptions.filter((_, i) => i !== index),
+                      { shouldDirty: true }
+                    )
+                  }
+                >
+                  {t('Remove')}
+                </Button>
+              </div>
+            ),
+          },
+        ]}
+      />
       {editing !== null && (
         <Dialog
           open
@@ -217,7 +243,9 @@ export function ScopeExceptions() {
                 onClick={() => {
                   const next = [...exceptions]
                   next[editing] = { ...draft, value }
-                  form.setValue('policy.exceptions', next)
+                  form.setValue('policy.exceptions', next, {
+                    shouldDirty: true,
+                  })
                   setEditing(null)
                 }}
               >
@@ -228,7 +256,7 @@ export function ScopeExceptions() {
         >
           <div className='grid gap-4'>
             <Label className='grid gap-1.5'>
-              {t('Scope')}
+              {t('Applies to')}
               <NativeSelect
                 value={draft.scope}
                 onChange={(e) =>
@@ -277,9 +305,11 @@ export function ScopeExceptions() {
               )}
             </div>
             <div className='grid gap-1.5'>
-              <span className='text-sm font-medium'>{t('Action')}</span>
+              <span className='text-sm font-medium'>
+                {t('Handling action')}
+              </span>
               <AuditModeField
-                label={t('Action')}
+                label={t('Handling action')}
                 value={draft.mode}
                 onChange={(mode) => setDraft({ ...draft, mode })}
               />

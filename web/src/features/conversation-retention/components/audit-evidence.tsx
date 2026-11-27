@@ -24,11 +24,11 @@ import {
 } from '@/features/usage-logs/components/dialogs/log-detail-layout'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
-import { sensitiveDataCategories } from '@/lib/sensitive-data'
 
 import {
   auditModeLabels,
   privacyActionLabels,
+  privacyCategoryLabel,
   privacyScopes,
   strictestMode,
 } from '../audit-policy'
@@ -63,15 +63,22 @@ function AuditFindings(props: { findings?: AuditFinding[]; omitted?: number }) {
     <>
       {props.findings?.map((finding) => (
         <DetailRow
-          key={JSON.stringify([finding.category, finding.rule, finding.path])}
-          label={t(
-            sensitiveDataCategories[finding.category] ?? finding.category
-          )}
+          key={JSON.stringify([
+            finding.category,
+            finding.rule,
+            finding.path,
+            finding.source,
+            finding.action,
+          ])}
+          label={privacyCategoryLabel(t, finding.category)}
           value={
             <span className='flex flex-wrap items-baseline gap-x-2'>
               {finding.role && <span>{t(sourceLabels[finding.role])}</span>}
-              {finding.rule && finding.rule !== finding.category && (
-                <span>{finding.rule}</span>
+              {finding.source === 'astrlink_guard' ? (
+                <span>{t('AstrLink Guard')}</span>
+              ) : (
+                finding.rule &&
+                finding.rule !== finding.category && <span>{finding.rule}</span>
               )}
               <code className='break-all'>{finding.path}</code>
               <span>× {formatNumber(finding.count, locale)}</span>

@@ -82,7 +82,11 @@ func startIngress(c *gin.Context, format types.RelayFormat, model string, task, 
 	policy := operation_setting.GetConversationAuditPolicy()
 	plan := planForPolicy(policy)
 	channel := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
-	inspection := newConversationInspection(policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), model, channel, auditFormat)
+	guardPath := ""
+	if !task && !socket {
+		guardPath = c.Request.URL.Path
+	}
+	inspection := newConversationInspection(policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), model, channel, auditFormat, guardPath)
 	if plan == nil {
 		changed, err := inspectConversation(c, auditFormat, inspection, nil)
 		return changed, nil, nil, err
@@ -104,7 +108,7 @@ func startIngress(c *gin.Context, format types.RelayFormat, model string, task, 
 		if err != nil {
 			return false, nil, nil, storeBodyError(err)
 		}
-		plan.retryPrivacy = &privacyIngress{original: raw, format: format, model: model}
+		plan.retryPrivacy = &privacyIngress{original: raw, format: format, model: model, guardPath: guardPath}
 		if channel == 0 && (socket || task) {
 			return false, nil, nil, nil
 		}
@@ -119,10 +123,11 @@ type privacyIngress struct {
 	reviewed []byte // masked field view used to approve the writes
 	// Writes from the request's one-time ingress. A channel retry reuses them
 	// without recontacting the plugins' external services.
-	writes  []requestpatch.Operation
-	format  types.RelayFormat
-	model   string
-	applied bool
+	writes    []requestpatch.Operation
+	format    types.RelayFormat
+	model     string
+	applied   bool
+	guardPath string // ordinary HTTP endpoint, empty for tasks and sockets
 }
 
 func (p *Plan) applyIngress(c *gin.Context, format types.RelayFormat, model string, channel int, inspection *conversationInspection) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
@@ -208,13 +213,13 @@ func (p *Plan) restoreIngressWrites(c *gin.Context, format types.RelayFormat, ch
 		// offsets in the original transcript.
 		for _, f := range processed.Findings {
 			for _, source := range inspection.Findings {
-				if source.Path == f.Path && source.Rule == f.Rule && source.Category == f.Category && source.Action == f.Action {
+				if source.Path == f.Path && source.Rule == f.Rule && source.Source == f.Source && source.Category == f.Category && source.Action == f.Action {
 					f.Count -= source.Count
 					break
 				}
 			}
 			if f.Count > 0 {
-				observePrivacy(&inspection.ConversationAudit, inspection.Protocol, inspection.Group, StageIngress+"/"+strings.TrimPrefix(f.Path, "/"), f.Action, []relaycommon.RequestPluginFinding{{Rule: f.Rule, Category: f.Category, Count: f.Count}})
+				observePrivacy(&inspection.ConversationAudit, inspection.Protocol, inspection.Group, StageIngress+"/"+strings.TrimPrefix(f.Path, "/"), f.Action, f)
 			}
 		}
 		inspection.OmittedFindings = max(inspection.OmittedFindings, processed.OmittedFindings)
@@ -242,7 +247,7 @@ func SelectedPrivacyIngress(c *gin.Context, channel int) (bool, []relaycommon.Re
 		return false, nil, nil, nil
 	}
 	retry := p.retryPrivacy
-	next := newConversationInspection(p.policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), retry.model, channel, types.RelayFormat(p.privacyProtocol))
+	next := newConversationInspection(p.policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), retry.model, channel, types.RelayFormat(p.privacyProtocol), retry.guardPath)
 	if retry.applied {
 		if next == nil && p.inspection == nil {
 			return false, nil, nil, nil
@@ -275,6 +280,10 @@ func SelectedPrivacyIngress(c *gin.Context, channel int) (bool, []relaycommon.Re
 			p.privacyAttempts = p.inspection.Attempts
 		}
 		if next != nil {
+			if p.inspection != nil && next.counter != nil {
+				next.counter = p.inspection.counter
+				next.HitsBySource = p.inspection.HitsBySource
+			}
 			next.Attempts = p.privacyAttempts
 		}
 		if err := replaceStoredBody(c, retry.original); err != nil {
@@ -883,7 +892,7 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 		if input.Channel != nil {
 			channel = input.Channel.ID
 		}
-		inspection := newConversationInspection(policy, input.Group, input.Group, input.Model, channel, types.RelayFormat(input.Format))
+		inspection := newConversationInspection(policy, input.Group, input.Group, input.Model, channel, types.RelayFormat(input.Format), input.Path)
 		if plan != nil {
 			plan.inspection = inspection
 		}
@@ -954,7 +963,7 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	}
 	if plan.policy != nil && plan.inspection != nil && plan.inspection.checkBeforeSend() && result.Rejected == nil && result.Failed == nil {
 		attempt := plan.inspection.attempt("not_sent", "unchecked")
-		patched, outcome := plan.inspection.checkFinal(ctx, call.Body, nil, true, &plan.media, &attempt)
+		patched, outcome := plan.inspection.checkFinal(ctx, types.RelayFormat(call.Format), call.Body, nil, true, &plan.media, &attempt)
 		if outcome.Failed != nil || outcome.Rejected != nil {
 			result.Failed, result.Rejected = outcome.Failed, outcome.Rejected
 		} else {

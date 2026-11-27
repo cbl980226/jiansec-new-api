@@ -100,6 +100,27 @@ func (s *Realtime) Audit(responseID string, evidence *types.ConversationAudit) {
 	}
 	audit := target.audit
 	audit.InspectionFailed = audit.InspectionFailed || evidence.InspectionFailed
+	if audit.HitsBySource == nil && len(evidence.HitsBySource) > 0 {
+		audit.HitsBySource = make(types.ConversationHitCounts)
+	}
+	for source, incomingCategories := range evidence.HitsBySource {
+		categories := audit.HitsBySource[source]
+		if categories == nil {
+			audit.HitsBySource[source] = incomingCategories
+			continue
+		}
+		for category, incoming := range incomingCategories {
+			prior := categories[category]
+			if prior == nil {
+				categories[category] = incoming
+				continue
+			}
+			prior.Count += incoming.Count
+			for name, n := range incoming.Rules {
+				prior.Rules[name] += n
+			}
+		}
+	}
 	const maxFindings = 64
 	for _, category := range evidence.MatchedCategories {
 		if !slices.Contains(audit.MatchedCategories, category) {

@@ -78,12 +78,138 @@ func (retentionReleasedOption) TableName() string { return "history_test_options
 func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
+			t.Run("named-custom-filter", func(t *testing.T) {
+				db := useSystemTaskMatrixDB(t, dialect)
+				require.NoError(t, db.AutoMigrate(&Option{}, &ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))
+				t.Cleanup(func() {
+					require.NoError(t, db.Migrator().DropTable(&ConversationHit{}, &ConversationBody{}, &ConversationRecord{}, &Option{}))
+				})
+				// An older release indexed a named category as unknown. Its retained
+				// audit envelope is still available after the transcript expires.
+				legacy := ConversationRecord{ID: 11, UserID: 1, RequestID: "old-staff", CreatedAt: 1, BodyExpired: true}
+				unknown := unclassifiedPrivacyHit
+				legacy.PrivacyHitCategories = &unknown
+				require.NoError(t, db.Create(&legacy).Error)
+				require.NoError(t, db.Create(&ConversationBody{RecordID: legacy.ID, Content: `{"audit":{"mode":"audit","findings":[{"category":"custom:Staff","rule":"Employee number","count":1,"action":"observed"}]}}`}).Error)
+				for i, category := range []string{"custom:Projects", "custom", "unrecognized"} {
+					record := ConversationRecord{UserID: 1, RequestID: fmt.Sprintf("new-%d", i), CreatedAt: int64(2 + i)}
+					audit := &types.ConversationAudit{Mode: "audit", MatchedCategories: []string{category}, Findings: []types.ConversationAuditFinding{{Category: category, Rule: "Rule", Action: "observed", Count: 1}}}
+					require.NoError(t, CreateConversationRecord(&record, types.ConversationContent{Audit: audit}))
+				}
+				for range 2 {
+					require.NoError(t, migrateConversationRetention(db))
+					hits, total, err := ListConversationPrivacyHits(t.Context(), ConversationPrivacyFilter{Category: "custom"}, 0, 10)
+					require.NoError(t, err)
+					require.EqualValues(t, 3, total)
+					require.Len(t, hits, 3)
+					assert.Equal(t, []string{"custom"}, hits[0].Categories)
+					assert.Equal(t, []string{"custom:Projects"}, hits[1].Categories)
+					assert.Equal(t, []string{"custom:Staff"}, hits[2].Categories)
+				}
+			})
+			t.Run("retained-hit-history", func(t *testing.T) {
+				db := useSystemTaskMatrixDB(t, dialect)
+				ctx := context.Background()
+				require.NoError(t, db.AutoMigrate(&Option{}, &ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))
+				t.Cleanup(func() {
+					require.NoError(t, db.Migrator().DropTable(&ConversationHit{}, &ConversationBody{}, &ConversationRecord{}, &Option{}))
+				})
+				require.NoError(t, db.Migrator().DropColumn(&ConversationRecord{}, "HitStatsVersion"))
+				custom := LongText(`{"custom:Staff":{"count":2,"rules":{"Staff":2}}}`)
+				samples := []struct {
+					record ConversationRecord
+					body   LongText
+				}{
+					{ConversationRecord{ID: 1, UserID: 1, RequestID: "old-regex", CreatedAt: 10, BodyExpired: true}, `{"audit":{"group":"team","findings":[{"category":"email","rule":"email","count":2,"action":"observed"}]},"input":[],"output":[]}`},
+					{ConversationRecord{ID: 2, UserID: 1, RequestID: "old-model", CreatedAt: 11, BodyExpired: true}, `{"audit":{"findings":[{"source":"astrlink_guard","category":"email","rule":"astrlink-guard:email","count":1,"action":"replaced"}]},"input":[],"output":[]}`},
+					{ConversationRecord{ID: 3, UserID: 1, RequestID: "ambiguous", CreatedAt: 12}, `{"audit":{"findings":[{"category":"email","rule":"email","count":2}],"attempts":[{"findings":[{"category":"email","rule":"email","count":2}]}]},"input":[],"output":[]}`},
+					{ConversationRecord{ID: 4, UserID: 1, RequestID: "old-custom", CreatedAt: 13, CustomRuleHits: &custom}, `{"audit":{"mode":"audit","findings":[{"category":"custom","rule":"Legacy reference","path":"ingress","count":1,"action":"replaced"}]}}`},
+					{ConversationRecord{ID: 5, UserID: 1, RequestID: "dual", CreatedAt: 14, BodyExpired: true}, `{"audit":{"mode":"audit","findings":[{"category":"phone","rule":"phone","count":2},{"source":"astrlink_guard","category":"phone","rule":"astrlink-guard:phone","count":1}]},"input":[],"output":[]}`},
+					{ConversationRecord{ID: 6, UserID: 1, RequestID: "out", CreatedAt: 15, BodyExpired: true}, `{"audit":{"mode":"audit","findings":[{"source":"astrlink_guard","category":"private_address","rule":"astrlink-guard:private_address","path":"egress/input","count":1}]},"input":[],"output":[]}`},
+					{ConversationRecord{ID: 7, UserID: 1, RequestID: "presence", CreatedAt: 16}, `{"audit":{"mode":"audit","findings":[{"category":"phone","rule":"phone","path":"egress","count":1}]},"input":[],"output":[]}`},
+					{ConversationRecord{ID: 8, UserID: 1, RequestID: "coalesced", CreatedAt: 17}, `{"audit":{"mode":"audit","findings":[{"category":"phone","rule":"phone","path":"egress/messages/0/content","count":2}],"attempts":[{"outcome":"unknown"},{"outcome":"unknown"}]}}`},
+					{ConversationRecord{ID: 11, UserID: 1, RequestID: "unknown-paths", CreatedAt: 17}, `{"audit":{"mode":"audit","findings":[{"category":"phone","rule":"phone","path":"egress/messages/0/content","count":1},{"category":"phone","rule":"phone","path":"egress/input/1/content","count":1}],"attempts":[{"outcome":"unknown"},{"outcome":"unknown"}]}}`},
+					{ConversationRecord{ID: 9, UserID: 1, RequestID: "reply-only", CreatedAt: 18}, `{"audit":{"mode":"replace","findings":[{"category":"phone","rule":"phone","path":"reply","count":1}]}}`},
+					{ConversationRecord{ID: 10, UserID: 1, RequestID: "partial-history", CreatedAt: 19}, `{"audit":{"mode":"audit","findings":[{"role":"user","category":"bank_card","rule":"bank_card","count":1},{"role":"user","source":"astrlink_guard","category":"bank_card","rule":"astrlink-guard:payment_card","count":1}],"attempts":[{"findings":[{"role":"user","source":"astrlink_guard","category":"bank_card","rule":"astrlink-guard:payment_card","count":1}]}]},"input":[{"role":"user","kind":"text","text":"abc def private","ranges":[{"category":"bank_card","rule":"bank_card","start":0,"end":3},{"category":"bank_card","rule":"astrlink-guard:payment_card","start":4,"end":7}]}]}`},
+				}
+				for i, source := range []string{"builtin", "local_model"} {
+					// Each historical capture covers only one of the two IP addresses.
+					body := fmt.Sprintf(`{"audit":{"mode":"audit","findings":[{"source":%q,"category":"ip","rule":"ip","role":"user","count":1}]},"input":[{"kind":"text","role":"user","text":"A 192.0.2.1 B 192.0.2.2","ranges":[{"category":"ip","rule":"ip","start":%d,"end":%d}]}]}`, source, 2+12*i, 11+12*i)
+					record := ConversationRecord{ID: int64(12 + i), UserID: 1, RequestID: "repeat", CreatedAt: 18}
+					require.NoError(t, db.Omit("HitStatsVersion").Create(&record).Error)
+					require.NoError(t, db.Create(&ConversationBody{RecordID: record.ID, Content: LongText(body)}).Error)
+				}
+				for _, s := range samples {
+					require.NoError(t, db.Omit("HitStatsVersion").Create(&s.record).Error)
+					require.NoError(t, db.Create(&ConversationBody{RecordID: s.record.ID, Content: s.body}).Error)
+				}
+				for _, id := range []int64{14, 15} {
+					record := ConversationRecord{ID: id, UserID: 1, RequestID: fmt.Sprintf("legacy-profile-%d", id), CreatedAt: 21}
+					require.NoError(t, db.Omit("HitStatsVersion").Create(&record).Error)
+					const repeated = `{"audit":{"mode":"replace","findings":[{"category":"email","rule":"email","path":"ingress","action":"observed","count":2}]}}`
+					require.NoError(t, db.Create(&ConversationBody{RecordID: id, Content: repeated}).Error)
+					if id == 15 {
+						// The previous preview already indexed these two observations as two sites.
+						require.NoError(t, db.Create(&ConversationHit{RecordID: id, RequestID: record.RequestID, CreatedAt: 21, Source: "builtin", Category: []byte("email"), HitCount: 2}).Error)
+					}
+				}
+				for range 2 {
+					require.NoError(t, migrateConversationRetention(db))
+				}
+				uncertain, err := ListConversationRuleStats(ctx, "builtin", 21, 21, "email", nil, 0, 20)
+				require.NoError(t, err)
+				assert.Zero(t, uncertain.Total, "bare profile observations cannot identify distinct locations on either upgrade path")
+				for _, tc := range []struct {
+					source, category string
+					id               int64
+					count            int
+				}{{"builtin", "email", 1, 2}, {"local_model", "email", 2, 1}, {"custom", "custom:Staff", 4, 2}, {"custom", "custom", 4, 1}, {"builtin", "phone", 5, 2}, {"local_model", "phone", 5, 1}, {"local_model", "private_address", 6, 1}, {"builtin", "bank_card", 10, 1}} {
+					stats, err := ListConversationRuleStats(ctx, tc.source, 0, -1, tc.category, nil, 0, 20)
+					require.NoError(t, err)
+					require.Equal(t, 1, stats.Total)
+					require.Len(t, stats.Requests, 1)
+					assert.Equal(t, tc.id, stats.Requests[0].RecordID)
+					assert.Equal(t, tc.count, stats.Requests[0].HitCount)
+					assert.Empty(t, stats.Requests[0].Title)
+					recent, err := ListConversationRuleStats(ctx, tc.source, 1000, 2000, tc.category, nil, 0, 20)
+					require.NoError(t, err)
+					assert.Zero(t, recent.Total)
+				}
+				merged, err := ListConversationRuleStats(ctx, "all", 0, -1, "phone", nil, 0, 20)
+				require.NoError(t, err)
+				require.Equal(t, 1, merged.Total)
+				require.Len(t, merged.Requests, 1, "a request detected by both methods is shown once")
+				assert.EqualValues(t, 5, merged.Requests[0].RecordID)
+				assert.Equal(t, 3, merged.Requests[0].HitCount)
+				assert.Equal(t, []string{"builtin", "local_model"}, merged.Requests[0].Sources)
+				ips, err := ListConversationRuleStats(ctx, "all", 0, -1, "ip", nil, 0, 20)
+				require.NoError(t, err)
+				require.Len(t, ips.Requests, 1)
+				assert.Equal(t, []string{"builtin", "local_model"}, ips.Requests[0].Sources)
+				assert.Empty(t, ips.Requests[0].Title, "neither capture covers all private values")
+				for page, want := range []struct {
+					id     int64
+					source string
+				}{{2, "local_model"}, {1, "builtin"}} {
+					emails, err := ListConversationRuleStats(ctx, "all", 10, 11, "email", nil, page, 1)
+					require.NoError(t, err)
+					require.Equal(t, 2, emails.Total)
+					require.Len(t, emails.Requests, 1)
+					assert.Equal(t, want.id, emails.Requests[0].RecordID)
+					assert.Equal(t, []string{want.source}, emails.Requests[0].Sources)
+				}
+				_, err = (ConversationCleanup{BeforeTimestamp: 20}).DeleteBatch(ctx, 20)
+				require.NoError(t, err)
+				stats, err := ListConversationRuleStats(ctx, "builtin", 0, -1, "email", nil, 0, 20)
+				require.NoError(t, err)
+				assert.Zero(t, stats.Total)
+			})
 			t.Run("privacy-index", func(t *testing.T) {
 				db := useSystemTaskMatrixDB(t, dialect)
 				ctx := context.Background()
-				require.NoError(t, db.AutoMigrate(&Option{}, &ConversationRecord{}, &ConversationBody{}))
+				require.NoError(t, db.AutoMigrate(&Option{}, &ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))
 				t.Cleanup(func() {
-					require.NoError(t, db.Migrator().DropTable(&ConversationBody{}, &ConversationRecord{}, &Option{}))
+					require.NoError(t, db.Migrator().DropTable(&ConversationHit{}, &ConversationBody{}, &ConversationRecord{}, &Option{}))
 				})
 				// Raw legacy JSON intentionally has no precise ranges. Body expiry kept
 				// its audit envelope intact; an upgrade must also index those records.
@@ -92,7 +218,7 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 				upstream := types.ConversationContent{
 					Input: []types.ConversationPart{{Role: "user", Kind: "text", Text: "Earliest retained question"}},
 					Audit: &types.ConversationAudit{Mode: "replace", Attempts: []types.ConversationAuditAttempt{
-						{Findings: []types.ConversationAuditFinding{{Category: "ipv6", Action: "replaced", Count: 1}}},
+						{Findings: []types.ConversationAuditFinding{{Category: "ipv6", Action: "replaced", Count: 1}, {Category: "private_person", Rule: "astrlink-guard:private_person", Action: "replaced", Count: 1}}},
 						{Findings: []types.ConversationAuditFinding{{Category: "ipv4", Action: "blocked", Count: 1}}, MatchedCategories: []string{"ipv4", "phone"}, OmittedFindings: 1},
 					}},
 				}
@@ -118,11 +244,20 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 					assert.EqualValues(t, 3, hit.RequestCount)
 				}
 				assert.Equal(t, live.ID, hits[0].ID)
-				assert.Equal(t, []string{"phone", "ip"}, hits[0].Categories)
+				assert.Equal(t, []string{"phone", "ip", "private_person"}, hits[0].Categories)
 				assert.Equal(t, "mixed", hits[0].Action)
 				assert.Equal(t, legacy.ID, hits[1].ID)
 				assert.Equal(t, []string{"email"}, hits[1].Categories)
 				assert.Equal(t, "observed", hits[1].Action)
+				hits, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{Category: "private_person"}, 0, 10)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, total)
+				require.Len(t, hits, 1)
+				assert.Equal(t, live.ID, hits[0].ID)
+				hits, total, err = ListConversationPrivacyHits(ctx, ConversationPrivacyFilter{Category: "private_address"}, 0, 10)
+				require.NoError(t, err)
+				assert.Zero(t, total)
+				assert.Empty(t, hits)
 				anchors, err := ListSessionPrivacyHits(ctx, live.ConversationKey)
 				require.NoError(t, err)
 				assert.Equal(t, []ConversationPrivacyHitLocation{{RecordID: legacy.ID, Ordinal: 1}, {RecordID: live.ID, Ordinal: 2}}, anchors)
@@ -164,11 +299,30 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 					assert.Equal(t, []string{"phone"}, hits[1].Rules)
 				}
 
+				const staff = "custom:员工编号"
+				grouped := ConversationRecord{UserID: 7, RequestID: "req-regex", CreatedAt: 160}
+				require.NoError(t, CreateConversationRecord(&grouped, types.ConversationContent{Audit: &types.ConversationAudit{HitSource: "custom", HitsBySource: types.ConversationHitCounts{"custom": {staff: {Count: 2, Rules: map[string]int{"正式": 2, "通用": 1}}}}}}))
+				_, err = ExpireConversationBodiesBatch(ctx, 200, 20)
+				require.NoError(t, err)
+				stats, err := ListConversationRuleStats(ctx, "custom", 159, 160, staff, map[string]bool{staff: false, "custom:项目": true}, 0, 20)
+				require.NoError(t, err)
+				assert.Equal(t, []ConversationRuleTypeStat{{Category: staff, RequestCount: 1, HitCount: 2, RuleCount: 2}, {Category: "custom:项目"}}, stats.Types)
+				require.Len(t, stats.Requests, 1)
+				assert.Equal(t, []string{"正式", "通用"}, stats.Requests[0].Rules)
+				assert.Equal(t, []ConversationRuleStat{{Name: "正式", RequestCount: 1, HitCount: 2}, {Name: "通用", RequestCount: 1, HitCount: 1}}, stats.Rules)
+				_, err = (ConversationCleanup{Scope: CleanupSelectedConversations, RecordIDs: []int64{grouped.ID}, MaxRecordID: grouped.ID}).DeleteBatch(ctx, 5)
+				require.NoError(t, err)
+				stats, err = ListConversationRuleStats(ctx, "custom", 159, 160, staff, nil, 0, 20)
+				require.NoError(t, err)
+				assert.Zero(t, stats.Total)
+
 			})
 			t.Run("manual-cleanup", func(t *testing.T) {
 				db := useSystemTaskMatrixDB(t, dialect)
-				require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
-				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&ConversationBody{}, &ConversationRecord{})) })
+				require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))
+				t.Cleanup(func() {
+					require.NoError(t, db.Migrator().DropTable(&ConversationHit{}, &ConversationBody{}, &ConversationRecord{}))
+				})
 				ctx := context.Background()
 				rows := []ConversationRecord{
 					{UserID: 1, Tool: "editor", SessionID: "shared", CreatedAt: 100},
@@ -231,13 +385,14 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					db := useSystemTaskMatrixDB(t, dialect)
 					t.Cleanup(func() {
-						require.NoError(t, db.Migrator().DropTable(&ConversationBody{}, &ConversationRecord{}, &Option{}))
+						require.NoError(t, db.Migrator().DropTable(&ConversationHit{}, &ConversationBody{}, &ConversationRecord{}, &Option{}))
 					})
 					require.NoError(t, db.AutoMigrate(&Option{}))
 					if tc.oldRecordTable {
-						require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}))
+						require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))
 						require.NoError(t, db.Migrator().DropColumn(&ConversationRecord{}, "BodyExpired"))
-						require.NoError(t, db.Omit("BodyExpired").Create(&ConversationRecord{ID: 43, UserID: 42}).Error)
+						require.NoError(t, db.Migrator().DropColumn(&ConversationRecord{}, "CustomRuleHits"))
+						require.NoError(t, db.Omit("BodyExpired", "CustomRuleHits").Create(&ConversationRecord{ID: 43, UserID: 42}).Error)
 						require.NoError(t, db.Create(&ConversationBody{RecordID: 43, Content: `{"input":[{"role":"user","kind":"text","text":"original"}],"output":[]}`}).Error)
 					}
 					if tc.oldDays != "" {
@@ -271,7 +426,7 @@ func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Exec("PRAGMA foreign_keys = ON").Error)
 					}
 					t.Cleanup(func() {
-						require.NoError(t, db.Migrator().DropTable(&conversationCleanupHold{}, &ConversationBody{}, &ConversationRecord{}, &retentionReleasedUser{}, &retentionReleasedOption{}))
+						require.NoError(t, db.Migrator().DropTable(&conversationCleanupHold{}, &ConversationHit{}, &ConversationBody{}, &ConversationRecord{}, &retentionReleasedUser{}, &retentionReleasedOption{}))
 					})
 					if upgrade {
 						require.NoError(t, db.AutoMigrate(&retentionReleasedUser{}, &retentionReleasedOption{}))

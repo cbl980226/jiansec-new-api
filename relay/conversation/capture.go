@@ -288,12 +288,12 @@ func Middleware() gin.HandlerFunc {
 				c.Request.Body = io.NopCloser(storage)
 			}
 		}
-		if protocol == "openai" {
+		if protocol == "openai" || protocol == "openai_responses" || protocol == "claude" {
 			// Only retained original message fields can receive highlight metadata.
 			// The capture already limits the number of parts and their total text.
 			lengths := make(map[string]int)
 			for _, part := range r.in.parts {
-				if strings.HasPrefix(part.key, "/messages/") && part.Text != "" && (part.Kind == "text" || part.Kind == "context") {
+				if strings.HasPrefix(part.key, "/") && part.Text != "" && (part.Kind == "text" || part.Kind == "context") {
 					lengths[part.key] = jsplugin.UTF16Len(part.Text)
 				}
 			}

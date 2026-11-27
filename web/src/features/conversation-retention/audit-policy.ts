@@ -22,10 +22,18 @@ import { sensitiveDataCategories } from '@/lib/sensitive-data'
 
 import type {
   AuditMode,
+  AuditPolicy,
+  HitSource,
   PrivacyHitAction,
   PrivacyScope,
   ScopeException,
 } from './types'
+
+export const hitSourceLabels = {
+  builtin: 'Built-in regex',
+  custom: 'Custom regex',
+  local_model: 'Local model',
+} satisfies Record<HitSource, string>
 
 export const auditModeLabels = {
   off: 'Do not process',
@@ -36,6 +44,7 @@ export const auditModeLabels = {
 
 export function privacyCategoryKey(category: string, rule?: string): string {
   if (category === 'ipv4' || category === 'ipv6') return 'ip'
+  if (category.startsWith('custom:')) return `type:${category}`
   if (category === 'custom' && rule) return `custom:${rule}`
   return category
 }
@@ -45,6 +54,7 @@ export function privacyCategoryLabel(
   category: string,
   rule?: string
 ): string {
+  if (category.startsWith('custom:')) return category.slice('custom:'.length)
   const label = t(sensitiveDataCategories[category] ?? category)
   return category === 'custom' && rule && rule !== category
     ? `${label} · ${rule}`
@@ -58,6 +68,14 @@ export const privacyActionLabels = {
   mixed: 'Mixed actions',
   unknown: 'Unknown',
 } satisfies Record<PrivacyHitAction, string>
+export const privacyActionBackgrounds = {
+  observed: 'bg-info/10',
+  replaced: 'bg-success/10',
+  blocked: 'bg-destructive/10',
+  mixed: 'bg-warning/10',
+  unknown: 'bg-muted',
+} satisfies Record<PrivacyHitAction, string>
+
 export const privacyActionColors = {
   observed: 'neutral',
   replaced: 'success',
@@ -93,8 +111,77 @@ export const builtInTypes = {
   id_card: 'ID card number',
   bank_card: 'Bank card number',
   api_key: 'API key',
-  password: 'Labeled passwords',
+  password: 'Passwords marked as passwords',
   ip: 'IP address',
+}
+
+// The settings API uses the model's native labels. Evidence uses the shared
+// audit category for cards and IP addresses, regardless of which detector matched.
+export const astrLinkGuardTypes = {
+  private_person: sensitiveDataCategories.private_person,
+  private_address: sensitiveDataCategories.private_address,
+  private_date: 'Personal dates (such as birthdays)',
+  account: 'Account IDs (such as usernames)',
+  phone: sensitiveDataCategories.phone,
+  email: sensitiveDataCategories.email,
+  payment_card: sensitiveDataCategories.bank_card,
+  ip_address: sensitiveDataCategories.ip,
+  url: 'Website addresses (URLs)',
+  common_secret: 'Passwords, keys and other credentials',
+}
+
+export function auditPolicyDraft(policy: AuditPolicy): AuditPolicy {
+  const detector =
+    policy.detector ??
+    (policy.astrlink_guard?.enabled ? 'local_model' : 'regex')
+  let regexSource = policy.regex_source
+  if (!regexSource) {
+    if (policy.rules.length > 0 && policy.categories.length === 0) {
+      regexSource = 'custom'
+    } else if (policy.rules.length === 0 || detector === 'local_model') {
+      regexSource = 'builtin'
+    }
+    // Older policies with both lists keep running both until a source is chosen.
+  }
+  let ruleTypes = policy.rule_types
+  if (!ruleTypes) {
+    for (const rule of policy.rules) {
+      if (rule.category === 'custom' || rule.category === 'api_key') {
+        ruleTypes ??= {}
+        ruleTypes[rule.category] = true
+      }
+    }
+  }
+  return {
+    ...policy,
+    ...(ruleTypes ? { rule_types: ruleTypes } : {}),
+    detector,
+    regex_source: regexSource,
+    astrlink_guard: {
+      enabled: detector === 'local_model',
+      categories: policy.astrlink_guard?.categories ?? [
+        'private_person',
+        'private_address',
+      ],
+    },
+    allowlist: policy.allowlist ?? [],
+  }
+}
+
+export function matchingScopeExceptions(
+  exceptions: ScopeException[],
+  scopes: Partial<Record<PrivacyScope, string>>
+): ScopeException[] {
+  // Match the gateway's trailing @key:value modifiers; other @ characters
+  // belong to the model name.
+  const model = scopes.model ?? ''
+  const baseModel =
+    model.replace(/(?:@[A-Za-z][A-Za-z0-9_-]*:[^@]*)+$/, '') || model
+  return exceptions.filter(
+    (item) =>
+      scopes[item.scope] === item.value ||
+      (item.scope === 'model' && item.value === baseModel)
+  )
 }
 
 export function strictestMode(

@@ -135,7 +135,7 @@ func MigrateConversationRedaction() error {
 		if len(redaction) > 0 {
 			policy := operation_setting.ConversationAuditPolicy{DefaultMode: "off"}
 			if raw, exists := values[operation_setting.ConversationAuditPolicyOption]; exists {
-				parsed, err := operation_setting.ParseConversationAuditPolicy(raw)
+				parsed, err := operation_setting.ParseStoredConversationAuditPolicy(raw)
 				if err != nil {
 					return err
 				}

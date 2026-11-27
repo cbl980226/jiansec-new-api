@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/astrlinkguard"
 	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
@@ -54,29 +55,25 @@ func orderedPrivacyIDs(ordinary, profiles []string, anchors map[string]string) [
 }
 
 // observePrivacy adds bounded evidence without retaining the request or reply.
-func observePrivacy(audit **types.ConversationAudit, protocol, group, path, action string, findings []relaycommon.RequestPluginFinding) {
-	if len(findings) == 0 {
-		return
-	}
+func observePrivacy(audit **types.ConversationAudit, protocol, group, path, action string, f types.ConversationAuditFinding) {
 	if *audit == nil {
 		*audit = &types.ConversationAudit{Mode: "replace", Protocol: protocol, Group: group, Attempts: []types.ConversationAuditAttempt{}}
 	}
-	for _, f := range findings {
-		if !slices.Contains((*audit).MatchedCategories, f.Category) {
-			(*audit).MatchedCategories = append((*audit).MatchedCategories, f.Category)
-		}
-		if i := slices.IndexFunc((*audit).Findings, func(prior types.ConversationAuditFinding) bool {
-			return prior.Category == f.Category && prior.Rule == f.Rule && prior.Action == action && prior.Path == path
-		}); i >= 0 {
-			(*audit).Findings[i].Count += f.Count
-			continue
-		}
-		if len((*audit).Findings) >= 64 {
-			(*audit).OmittedFindings++
-			continue
-		}
-		(*audit).Findings = append((*audit).Findings, types.ConversationAuditFinding{Rule: f.Rule, Category: f.Category, Path: path, Count: f.Count, Action: action})
+	if !slices.Contains((*audit).MatchedCategories, f.Category) {
+		(*audit).MatchedCategories = append((*audit).MatchedCategories, f.Category)
 	}
+	if i := slices.IndexFunc((*audit).Findings, func(prior types.ConversationAuditFinding) bool {
+		return prior.Category == f.Category && prior.Rule == f.Rule && prior.Source == f.Source && prior.Action == action && prior.Path == path
+	}); i >= 0 {
+		(*audit).Findings[i].Count += f.Count
+		return
+	}
+	if len((*audit).Findings) >= 64 {
+		(*audit).OmittedFindings++
+		return
+	}
+	f.Path, f.Action = path, action
+	(*audit).Findings = append((*audit).Findings, f)
 }
 
 // These transports own the send after the last request-processing stage.
@@ -88,7 +85,7 @@ func (p *Plan) readOnlyEgress(channelType int) bool {
 // the transport does not expose what it eventually puts on the wire.
 func (i *conversationInspection) recordFinalFindings(candidate types.ConversationAuditAttempt) {
 	for _, finding := range candidate.Findings {
-		observePrivacy(&i.ConversationAudit, i.Protocol, i.Group, StageEgress+"/"+strings.TrimPrefix(finding.Path, "/"), finding.Action, []relaycommon.RequestPluginFinding{{Rule: finding.Rule, Category: finding.Category, Count: finding.Count}})
+		observePrivacy(&i.ConversationAudit, i.Protocol, i.Group, StageEgress+"/"+strings.TrimPrefix(finding.Path, "/"), finding.Action, finding)
 	}
 	i.OmittedFindings += candidate.OmittedFindings
 	for _, category := range candidate.MatchedCategories {
@@ -107,7 +104,7 @@ func (p *Plan) runAudited(ctx context.Context, call Call, audit **types.Conversa
 		if call.Channel != nil {
 			attempt.ChannelID = call.Channel.ID
 		}
-		_, outcome := i.checkFinal(ctx, call.Body, nil, false, &p.media, &attempt)
+		_, outcome := i.checkFinal(ctx, relaytypes.RelayFormat(call.Format), call.Body, nil, false, &p.media, &attempt)
 		if !p.socket && p.submission == nil {
 			i.recordFinalFindings(attempt)
 			if outcome.Rejected != nil || outcome.Failed != nil {
@@ -122,27 +119,44 @@ func (p *Plan) runAudited(ctx context.Context, call Call, audit **types.Conversa
 			return outcome
 		}
 	}
+	if (call.Stage == StageIngress || call.Stage == StageEgress) && p.privacyChannels != nil && call.privacyCounter == nil {
+		if p.inspection != nil {
+			call.privacyCounter = p.inspection.counter
+		} else {
+			if p.profileCounter == nil {
+				p.profileCounter = conversationprivacy.NewRuleTypeCounter()
+			}
+			call.privacyCounter = p.profileCounter
+		}
+	}
 	out := p.Run(ctx, call)
 	for _, step := range out.Steps {
 		if step.Plugin != privacyProcessor {
 			continue
 		}
 		for _, f := range step.privacyFindings {
-			entry := relaycommon.RequestPluginFinding{Rule: f.Rule, Category: f.Category, Count: f.Count}
+			source := "builtin"
+			if f.Category == "custom" {
+				source = "custom"
+			}
+			entry := types.ConversationAuditFinding{Rule: f.Rule, Category: f.Category, Count: f.Count, Source: source}
 			switch step.Action {
 			case "reject":
-				observePrivacy(audit, p.privacyProtocol, call.Group, call.Stage, "blocked", []relaycommon.RequestPluginFinding{entry})
+				observePrivacy(audit, p.privacyProtocol, call.Group, call.Stage, "blocked", entry)
 			case "continue":
 				if f.Count > f.Unchanged {
 					entry.Count = f.Count - f.Unchanged
-					observePrivacy(audit, p.privacyProtocol, call.Group, call.Stage, "replaced", []relaycommon.RequestPluginFinding{entry})
+					observePrivacy(audit, p.privacyProtocol, call.Group, call.Stage, "replaced", entry)
 				}
 				if f.Unchanged > 0 {
 					entry.Count = f.Unchanged
-					observePrivacy(audit, p.privacyProtocol, call.Group, call.Stage, "observed", []relaycommon.RequestPluginFinding{entry})
+					observePrivacy(audit, p.privacyProtocol, call.Group, call.Stage, "observed", entry)
 				}
 			}
 		}
+	}
+	if call.privacyCounter != nil && *audit != nil {
+		(*audit).HitsBySource = call.privacyCounter.Hits
 	}
 	out.Steps = slices.DeleteFunc(out.Steps, func(step Step) bool { return step.Plugin == privacyProcessor })
 	out.Record = slices.DeleteFunc(out.Record, func(entry relaycommon.RequestPluginRecord) bool { return entry.Plugin == privacyProcessor })
@@ -150,11 +164,14 @@ func (p *Plan) runAudited(ctx context.Context, call Call, audit **types.Conversa
 }
 
 type conversationInspection struct {
+	counter    *conversationprivacy.RuleTypeCounter
 	options    *conversationprivacy.Options
+	guard      conversationprivacy.Guard
 	finalCheck string
 	*types.ConversationAudit
 	rules         []map[string]string
 	replacedInput bool
+	outbound      bool
 }
 
 // ConversationAudit returns the completed observations to the transcript writer.
@@ -199,20 +216,35 @@ func markConversationFindings(findings []types.ConversationAuditFinding, action 
 	}
 }
 
-func newConversationInspection(policy *operation_setting.ConversationAuditPolicy, group, routeGroup, model string, channel int, format relaytypes.RelayFormat) *conversationInspection {
+func newConversationInspection(policy *operation_setting.ConversationAuditPolicy, group, routeGroup, model string, channel int, format relaytypes.RelayFormat, guardPath string) *conversationInspection {
 	mode := policy.ModeFor(group)
 	var matched []types.ConversationAuditException
 	var options *conversationprivacy.Options
+	var guard conversationprivacy.Guard
+	activeRules := policy.Rules
 	if policy.Version >= 2 {
-		if len(policy.Categories) == 0 && len(policy.Rules) == 0 {
+		if !policy.HasDetectors() {
 			return nil
+		}
+		categories := policy.Categories
+		if policy.Detector == "local_model" || policy.RegexSource == "custom" {
+			categories = nil
+		}
+		if policy.Detector == "local_model" || policy.RegexSource == "builtin" {
+			activeRules = nil
+		}
+		if policy.GuardEnabled() {
+			switch guardPath {
+			case "/v1/chat/completions", "/pg/chat/completions", "/v1/messages", "/v1/responses":
+				guard = conversationprivacy.Guard{Format: format, Categories: policy.AstrLinkGuard.Categories, Detect: astrlinkguard.Detect}
+			}
 		}
 		action, matches := policy.Resolve(group, routeGroup, model, channel)
 		mode = action
 		for _, match := range matches {
 			matched = append(matched, types.ConversationAuditException{Scope: match.Scope, Value: match.Value, Mode: match.Mode})
 		}
-		options = &conversationprivacy.Options{Categories: policy.Categories, Replacement: policy.Replacement}
+		options = &conversationprivacy.Options{Categories: categories, Replacement: policy.Replacement, ModelOnly: policy.Detector == "local_model", Allowlist: policy.Allowlist}
 	}
 	if mode == "off" && (options == nil || len(policy.Exceptions) == 0) {
 		return nil
@@ -223,20 +255,47 @@ func newConversationInspection(policy *operation_setting.ConversationAuditPolicy
 	}
 	if options != nil {
 		audit.PolicyVersion = policy.Version
+		audit.HitSource = policy.RegexSource
+		if policy.Detector == "local_model" {
+			audit.HitSource = "local_model"
+		}
 	}
-	rules := make([]map[string]string, 0, len(policy.Rules))
-	for _, rule := range policy.Rules {
+	rules := make([]map[string]string, 0, len(activeRules))
+	for _, rule := range activeRules {
+		if policy.Version >= 2 && !policy.RuleTypeEnabled(rule.Category) {
+			continue
+		}
 		rules = append(rules, map[string]string{"id": rule.Name, "pattern": rule.Pattern, "category": rule.Category, "replacement": rule.Replacement})
 	}
-	return &conversationInspection{ConversationAudit: audit, rules: rules, options: options, finalCheck: policy.FinalCheck}
+	counter := conversationprivacy.NewRuleTypeCounter()
+	audit.HitsBySource = counter.Hits
+	return &conversationInspection{counter: counter, ConversationAudit: audit, rules: rules, options: options, guard: guard, finalCheck: policy.FinalCheck}
 }
 
 func (i *conversationInspection) attempt(outcome, content string) types.ConversationAuditAttempt {
 	return types.ConversationAuditAttempt{PolicyVersion: i.PolicyVersion, Mode: i.Mode, MatchedExceptions: i.MatchedExceptions, Outcome: outcome, ContentStatus: content}
 }
 
-func (i *conversationInspection) checkFinal(ctx context.Context, raw []byte, form *formBody, writable bool, media *requestMedia, attempt *types.ConversationAuditAttempt) ([]byte, Outcome) {
+func (i *conversationInspection) checkFinal(ctx context.Context, format relaytypes.RelayFormat, raw []byte, form *formBody, writable bool, media *requestMedia, attempt *types.ConversationAuditAttempt) ([]byte, Outcome) {
 	final := *i
+	final.outbound = true
+	// A channel can convert the client protocol. Inspect the fields of the
+	// actual upstream message and retain "unchecked" for unsupported formats.
+	guardChecked := final.options == nil || !final.options.ModelOnly || final.guard.Detect != nil
+	if final.guard.Detect != nil {
+		final.guard.Format = format
+		switch format {
+		case relaytypes.RelayFormatOpenAI, relaytypes.RelayFormatClaude:
+			guardChecked = form == nil && gjson.GetBytes(raw, "messages").IsArray()
+		case relaytypes.RelayFormatOpenAIResponses:
+			guardChecked = form == nil && gjson.GetBytes(raw, "input").Exists()
+		default:
+			guardChecked = false
+		}
+		if !guardChecked {
+			final.guard = conversationprivacy.Guard{}
+		}
+	}
 	final.ConversationAudit = &types.ConversationAudit{Mode: i.Mode}
 	if !writable && i.options != nil {
 		final.Mode = "audit"
@@ -252,7 +311,9 @@ func (i *conversationInspection) checkFinal(ctx context.Context, raw []byte, for
 		return nil, failed
 	}
 	if !final.HasFindings() {
-		attempt.ContentStatus = "clear"
+		if guardChecked {
+			attempt.ContentStatus = "clear"
+		}
 		return raw, Outcome{}
 	}
 	attempt.ContentStatus = "matched"
@@ -268,9 +329,17 @@ func (i *conversationInspection) checkFinal(ctx context.Context, raw []byte, for
 		}
 		if !final.HasFindings() {
 			markConversationFindings(attempt.Findings, "replaced")
-			attempt.ContentStatus = "clear"
+			if guardChecked {
+				attempt.ContentStatus = "clear"
+			} else {
+				attempt.ContentStatus = "unchecked"
+			}
 			return patched, Outcome{}
 		}
+	}
+	if i.Mode == "replace" && i.options != nil && i.finalCheck == "off" {
+		// Keep any successful replacements when the policy permits remaining hits.
+		return patched, Outcome{}
 	}
 	attempt.Outcome = "blocked"
 	markConversationFindings(attempt.Findings, "blocked")
@@ -278,15 +347,24 @@ func (i *conversationInspection) checkFinal(ctx context.Context, raw []byte, for
 }
 
 func (i *conversationInspection) checkBeforeSend() bool {
-	return i.Mode == "audit" || i.Mode == "block" || i.Mode == "replace" && i.finalCheck != "off"
+	return i.Mode == "audit" || i.Mode == "block" || i.Mode == "replace" && (i.options != nil || i.finalCheck != "off")
 }
 
 func (i *conversationInspection) scanBody(ctx context.Context, body []byte, form *formBody, media *requestMedia, masked bool, lengths map[string]int) ([]byte, bool, error) {
-	patched, err := conversationprivacy.Inspect(ctx, body, i.rules, i.ConversationAudit, masked, lengths, i.options)
-	if err != nil || i.options == nil || media == nil {
+	guard := i.guard
+	if form != nil {
+		guard = conversationprivacy.Guard{}
+	}
+	// A channel can move an unchanged value to a different message or protocol
+	// even when ingress only observed it. Keep original coordinates at ingress.
+	options := i.options.ForInspection(i.counter, masked || i.outbound)
+	patched, err := conversationprivacy.InspectWithGuard(ctx, body, i.rules, i.ConversationAudit, masked, lengths, options, guard)
+	if i.options == nil || i.options.ModelOnly || media == nil || patched == nil || err != nil && i.Mode != "audit" {
 		return patched, false, err
 	}
-	return i.inspectAttachments(ctx, patched, form, media, masked)
+	// Audit mode still records attachment rule matches if the model fails.
+	patched, immutable, attachmentErr := i.inspectAttachments(ctx, patched, form, media, masked, options)
+	return patched, immutable, errors.Join(err, attachmentErr)
 }
 
 // inspectConversation runs once before ordinary ingress plugins. The retention
@@ -362,7 +440,7 @@ func inspectConversation(c *gin.Context, format relaytypes.RelayFormat, inspecti
 
 // A PDF, DOCX or truncated document exposes readable text but cannot be
 // safely rewritten. Reuse the same bounded document reader as other stages.
-func (i *conversationInspection) inspectAttachments(ctx context.Context, body []byte, form *formBody, cache *requestMedia, masked bool) ([]byte, bool, error) {
+func (i *conversationInspection) inspectAttachments(ctx context.Context, body []byte, form *formBody, cache *requestMedia, masked bool, options *conversationprivacy.Options) ([]byte, bool, error) {
 	var media []inlineMedia
 	view := body
 	if form == nil {
@@ -384,7 +462,10 @@ func (i *conversationInspection) inspectAttachments(ctx context.Context, body []
 			return nil, false, err
 		}
 		evidence := types.ConversationAudit{Mode: i.Mode}
-		patched, err := conversationprivacy.Inspect(ctx, input, i.rules, &evidence, masked, nil, i.options)
+		attachmentOptions := *options
+		attachmentOptions.AttachmentRef = file.Ref
+		attachmentOptions.ReadOnlyAttachment = !file.Rewritable || read.Truncated
+		patched, err := conversationprivacy.Inspect(ctx, input, i.rules, &evidence, masked, nil, &attachmentOptions)
 		if err != nil {
 			return nil, false, err
 		}
@@ -411,7 +492,7 @@ func (i *conversationInspection) inspectAttachments(ctx context.Context, body []
 			if applied {
 				action = finding.Action
 			}
-			observePrivacy(&i.ConversationAudit, i.Protocol, i.Group, file.Path, action, []relaycommon.RequestPluginFinding{{Rule: finding.Rule, Category: finding.Category, Count: finding.Count}})
+			observePrivacy(&i.ConversationAudit, i.Protocol, i.Group, file.Path, action, finding)
 		}
 	}
 	if blocked || len(changes) == 0 {
@@ -477,7 +558,7 @@ func InspectUpstreamConversation(c *gin.Context, req *http.Request, format relay
 	if plan := planOf(c); plan != nil {
 		media = &plan.media
 	}
-	patched, outcome := inspection.checkFinal(c.Request.Context(), raw, form, writable, media, observed)
+	patched, outcome := inspection.checkFinal(c.Request.Context(), format, raw, form, writable, media, observed)
 	if apiErr := settle(c, outcome); apiErr != nil {
 		return observed, apiErr
 	}

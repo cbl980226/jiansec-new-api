@@ -1920,7 +1920,7 @@ func TestUnifiedPrivacySelectsOneActionBeforeRewriting(t *testing.T) {
 
 func TestUnifiedPrivacyChecksAttachments(t *testing.T) {
 	require.NoError(t, i18n.Init())
-	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["ip"],"replacement":"[internal]","final_check":"reject","rules":[{"name":"staff","pattern":"EMP-[0-9]+","category":"custom","replacement":"[staff]"}]}`)
+	useAuditPolicy(t, `{"version":2,"detector":"regex","regex_source":"custom","default_mode":"replace","categories":["ip"],"replacement":"[internal]","final_check":"reject","rules":[{"name":"staff","pattern":"EMP-[0-9]+","category":"custom","replacement":"[staff]"}]}`)
 	c := newContext(chatBody(chatFile("contact.txt", dataURI("text/plain", []byte("EMP-75")))), "default")
 	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
@@ -2067,7 +2067,7 @@ func TestUnifiedPrivacyRejectsRetryWithAmbiguousIngressWrite(t *testing.T) {
 }
 
 func TestUnifiedPrivacyReportsOnlyActualReplacements(t *testing.T) {
-	useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"[private]","final_check":"off","rules":[{"category":"custom","name":"same","pattern":"EMP-[0-9]+","replacement":"EMP-0"},{"category":"custom","name":"internal-mail","pattern":"alice@example[.]org","replacement":"[staff]"}]}`)
+	useAuditPolicy(t, `{"version":2,"detector":"regex","regex_source":"custom","default_mode":"replace","categories":["email"],"replacement":"[private]","final_check":"off","rules":[{"category":"custom","name":"same","pattern":"EMP-[0-9]+","replacement":"EMP-0"},{"category":"custom","name":"internal-mail","pattern":"alice@example[.]org","replacement":"[staff]"}]}`)
 	c := newContext(`{"input":"alice@example.org EMP-0 EMP-7"}`, "default")
 	_, _, apiErr := Ingress(c, types.RelayFormatOpenAIResponses)
 	require.Nil(t, apiErr)
@@ -2085,6 +2085,55 @@ func TestUnifiedPrivacyReportsOnlyActualReplacements(t *testing.T) {
 	}
 	assert.Equal(t, 1, observed)
 	assert.Equal(t, 1, replaced)
+}
+
+func TestUnifiedPrivacyAllowsSendingAfterFinalReplacement(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, tc := range []struct {
+		name, replacement, wantText, status, action string
+		writable                                    bool
+	}{
+		{"writable", "[private]", "contact [private]", "clear", "replaced", true},
+		{"replacement still matches", "replacement@example.net", "contact replacement@example.net", "matched", "replaced", true},
+		{"read-only", "[private]", "contact staff@example.org", "matched", "observed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"`+tc.replacement+`","final_check":"off"}`)
+			c := newContext(`{"messages":[{"role":"user","content":"original input"}]}`, "default")
+			_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+			require.Nil(t, apiErr)
+
+			const raw = `{"messages":[{"role":"user","content":"contact staff@example.org"}]}`
+			req, err := http.NewRequest(http.MethodPost, "https://upstream.example.test/v1/chat/completions", strings.NewReader(raw))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			attempt, apiErr := InspectUpstreamConversation(c, req, types.RelayFormatOpenAI, tc.writable)
+			require.Nil(t, apiErr)
+			sent, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantText, gjson.GetBytes(sent, "messages.0.content").String())
+			require.NotNil(t, attempt)
+			assert.Equal(t, tc.status, attempt.ContentStatus)
+			require.Len(t, attempt.Findings, 1)
+			assert.Equal(t, tc.action, attempt.Findings[0].Action)
+		})
+	}
+	t.Run("detector failure stops the send", func(t *testing.T) {
+		t.Setenv("ASTRLINK_GUARD_HOME", t.TempDir())
+		useAuditPolicy(t, `{"version":2,"detector":"local_model","default_mode":"replace","categories":[],"astrlink_guard":{"categories":["email"]},"replacement":"[private]","final_check":"off"}`)
+		c := newContext(`{"messages":[]}`, "default")
+		_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+		require.Nil(t, apiErr)
+		const raw = `{"messages":[{"role":"user","content":"contact staff@example.org"}]}`
+		req, err := http.NewRequest(http.MethodPost, "https://upstream.example.test/v1/chat/completions", strings.NewReader(raw))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		attempt, apiErr := InspectUpstreamConversation(c, req, types.RelayFormatOpenAI, true)
+		require.NotNil(t, apiErr)
+		require.NotNil(t, attempt)
+		assert.Equal(t, "not_sent", attempt.Outcome)
+		assert.True(t, ConversationAudit(c).InspectionFailed)
+	})
 }
 
 func TestUnifiedPrivacyVerifiesAttachmentsAddedBeforeSending(t *testing.T) {

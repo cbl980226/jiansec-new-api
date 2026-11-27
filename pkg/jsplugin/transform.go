@@ -189,6 +189,8 @@ type TransformContext struct {
 	// Media gives the hook's utils the request's attachments; nil when the
 	// stage offers none.
 	Media MediaSource `json:"-"`
+	// CountPrivacyMatch is available only to the gateway-owned privacy processor.
+	CountPrivacyMatch moejs.NativeFunc `json:"-"`
 	// keywordFields are the plugin's keywords format properties.
 	keywordFields []string
 }
@@ -387,6 +389,9 @@ func (p *LoadedPlugin) transformHookContext(tctx *TransformContext) map[string]a
 		"user":     map[string]any{"id": tctx.User.ID, "username": tctx.User.Username},
 		"instance": map[string]any{"id": tctx.Instance.ID, "name": tctx.Instance.Name},
 		"config":   RawJSON(config),
+	}
+	if p.builtinTextProcessor && tctx.CountPrivacyMatch != nil {
+		hookCtx["countPrivacyMatch"] = tctx.CountPrivacyMatch
 	}
 	if tctx.Token != nil {
 		hookCtx["token"] = map[string]any{"id": tctx.Token.ID, "name": tctx.Token.Name}

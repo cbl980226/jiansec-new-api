@@ -21,7 +21,12 @@ import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 
-import { auditModeLabels, privacyScopes, strictestMode } from '../audit-policy'
+import {
+  auditModeLabels,
+  matchingScopeExceptions,
+  privacyScopes,
+  strictestMode,
+} from '../audit-policy'
 import type { AuditPolicy, PrivacyScope } from '../types'
 
 // Same phone boundaries and number formats as pkg/conversationprivacy/privacy.js.
@@ -33,16 +38,7 @@ export function HandlingExample({ policy }: { policy: AuditPolicy }) {
   const [scopes, setScopes] = useState<Partial<Record<PrivacyScope, string>>>(
     {}
   )
-  // Match the gateway's trailing @key:value modifiers; other @ characters
-  // belong to the model name.
-  const model = scopes.model ?? ''
-  const baseModel =
-    model.replace(/(?:@[A-Za-z][A-Za-z0-9_-]*:[^@]*)+$/, '') || model
-  const matches = policy.exceptions.filter(
-    (item) =>
-      scopes[item.scope] === item.value ||
-      (item.scope === 'model' && item.value === baseModel)
-  )
+  const matches = matchingScopeExceptions(policy.exceptions, scopes)
   const mode = strictestMode(matches, policy.default_mode)
   const detected = policy.categories.includes('phone')
   const phone = '13800000000'
@@ -55,13 +51,12 @@ export function HandlingExample({ policy }: { policy: AuditPolicy }) {
   // This local example exercises the built-in phone rule. Other enabled
   // rules can also match a replacement.
   const partialExample =
-    policy.rules.length > 0 ||
-    (detected &&
-      mode === 'replace' &&
-      !failedCheck &&
-      policy.final_check === 'reject' &&
-      policy.replacement !== '[REDACTED]' &&
-      policy.categories.some((category) => category !== 'phone'))
+    detected &&
+    mode === 'replace' &&
+    !failedCheck &&
+    policy.final_check === 'reject' &&
+    policy.replacement !== '[REDACTED]' &&
+    policy.categories.some((category) => category !== 'phone')
   const resultLabel = partialExample
     ? t('Phone rule result')
     : t('Sent to the model')
@@ -73,45 +68,49 @@ export function HandlingExample({ policy }: { policy: AuditPolicy }) {
       })
   return (
     <div className='space-y-3'>
-      {partialExample && (
+      <p className='text-muted-foreground text-sm'>
+        {t('This example illustrates only the built-in phone number rule.')}
+      </p>
+      <section className='space-y-3 rounded-lg border p-4'>
+        <h3 className='text-sm font-medium'>{t('Request scope')}</h3>
+        <div className='flex flex-wrap gap-2'>
+          <Button
+            type='button'
+            size='sm'
+            variant={!matches.length ? 'outline' : 'ghost'}
+            aria-pressed={!matches.length}
+            onClick={() => setScopes({})}
+          >
+            {t('Site default')}
+          </Button>
+          {policy.exceptions.map((item) => {
+            const selected = scopes[item.scope] === item.value
+            return (
+              <Button
+                type='button'
+                size='sm'
+                variant={selected ? 'outline' : 'ghost'}
+                aria-pressed={selected}
+                title={t(privacyScopes[item.scope])}
+                key={JSON.stringify([item.scope, item.value])}
+                onClick={() =>
+                  setScopes({
+                    ...scopes,
+                    [item.scope]: selected ? undefined : item.value,
+                  })
+                }
+              >
+                {item.scope === 'channel' ? '#' : ''}
+                {item.value}
+              </Button>
+            )
+          })}
+        </div>
         <p className='text-muted-foreground text-xs'>
-          {t('This example illustrates only the built-in phone number rule.')}
+          {t('Select matching settings to compare how the request is handled.')}
         </p>
-      )}
-      <div className='bg-muted flex flex-wrap gap-1 rounded-lg p-1'>
-        <Button
-          type='button'
-          size='sm'
-          variant={!matches.length ? 'outline' : 'ghost'}
-          aria-pressed={!matches.length}
-          onClick={() => setScopes({})}
-        >
-          {t('Ordinary request')}
-        </Button>
-        {policy.exceptions.map((item) => {
-          const selected = scopes[item.scope] === item.value
-          return (
-            <Button
-              type='button'
-              size='sm'
-              variant={selected ? 'outline' : 'ghost'}
-              aria-pressed={selected}
-              title={t(privacyScopes[item.scope])}
-              key={JSON.stringify([item.scope, item.value])}
-              onClick={() =>
-                setScopes({
-                  ...scopes,
-                  [item.scope]: selected ? undefined : item.value,
-                })
-              }
-            >
-              {item.scope === 'channel' ? '#' : ''}
-              {item.value}
-            </Button>
-          )
-        })}
-      </div>
-      <dl className='bg-muted/30 space-y-2 rounded-lg border p-3 text-sm'>
+      </section>
+      <dl className='grid gap-4 rounded-lg border p-4 text-sm sm:grid-cols-2'>
         <div>
           <dt className='text-muted-foreground text-xs'>{t('User input')}</dt>
           <dd>{input}</dd>
@@ -130,7 +129,8 @@ export function HandlingExample({ policy }: { policy: AuditPolicy }) {
       {!detected ? (
         <p>{t('Phone number detection is off for this example.')}</p>
       ) : (
-        <div className='space-y-1'>
+        <div className='space-y-1 rounded-lg border p-4 text-sm'>
+          <h3 className='font-medium'>{t('Handling reason')}</h3>
           <p>
             {matches.length
               ? matches

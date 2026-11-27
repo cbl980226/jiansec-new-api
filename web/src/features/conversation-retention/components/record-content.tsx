@@ -43,6 +43,7 @@ import { RetainedPart } from './retained-part'
 export function RecordContent(props: {
   record: ConversationDetail
   previous?: ConversationDetail
+  hitSummary?: React.ReactNode
   requestNumber?: number
 }) {
   const { t, i18n } = useTranslation()
@@ -239,7 +240,7 @@ export function RecordContent(props: {
   return (
     <div className='space-y-4'>
       {props.requestNumber !== undefined && requestInformation}
-      {auditEvidence}
+      {props.hitSummary ?? auditEvidence}
       {props.record.audit && props.record.audit.mode !== 'off' && (
         <h4 className='text-sm font-medium'>{t('Original request')}</h4>
       )}

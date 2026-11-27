@@ -48,14 +48,29 @@ import { RecordContent } from './record-content'
 import { SessionRecords } from './session-records'
 
 export function RecordSheet(props: {
-  record: ConversationSummary
+  record: Pick<
+    ConversationSummary,
+    'id' | 'title' | 'created_at' | 'username'
+  > &
+    Partial<
+      Pick<
+        ConversationSummary,
+        'request_count' | 'tool' | 'models' | 'conversation_key'
+      >
+    >
+  hit?: {
+    model: string
+    group: string
+    summary: React.ReactNode
+    trigger: HTMLElement
+  }
   onClose: () => void
   privacyHit?: boolean
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const userId = useAuthStore((state) => state.auth.user?.id)
-  const conversationKey = props.record.conversation_key
+  const conversationKey = props.record.conversation_key ?? ''
   const grouped = Boolean(conversationKey) && !props.privacyHit
   const [position, setPosition] = useState<{
     page: number
@@ -80,13 +95,14 @@ export function RecordSheet(props: {
     gcTime: 0,
     retry: false,
   })
+  const recordTimeLabel = grouped ? t('Last activity') : t('Time')
   let calls = t('Independent request')
   if (grouped) {
     calls =
       props.record.request_count === 1
         ? t('1 call')
         : t('{{calls}} calls', {
-            calls: formatNumber(props.record.request_count, locale),
+            calls: formatNumber(props.record.request_count ?? 1, locale),
           })
   }
   return (
@@ -99,6 +115,7 @@ export function RecordSheet(props: {
       <SheetContent
         className='bg-card w-full gap-0 sm:max-w-[920px]'
         showCloseButton={false}
+        finalFocus={props.hit ? () => props.hit?.trigger : undefined}
       >
         <SheetHeader className='shrink-0 gap-2 border-b p-4 sm:p-6'>
           <div className='flex items-start justify-between gap-4'>
@@ -125,7 +142,10 @@ export function RecordSheet(props: {
               </Avatar>
               {props.record.username || '—'}
             </span>
-            {query.data?.audit?.group && <span>{query.data.audit.group}</span>}
+            {(query.data?.audit?.group || props.hit?.group) && (
+              <span>{query.data?.audit?.group || props.hit?.group}</span>
+            )}
+            {props.hit?.model && <span>{props.hit.model}</span>}
             {!props.privacyHit && (
               <>
                 <span>{props.record.tool || '—'}</span>
@@ -133,7 +153,7 @@ export function RecordSheet(props: {
                   className='max-w-[20rem] text-[13px]'
                   tabIndex={0}
                 >
-                  {props.record.models.join(', ')}
+                  {props.record.models?.join(', ')}
                 </TruncatedCell>
               </>
             )}
@@ -142,7 +162,7 @@ export function RecordSheet(props: {
                 grouped ? 'whitespace-nowrap sm:ml-auto' : 'whitespace-nowrap'
               }
             >
-              {grouped ? t('Last activity') : t('Time')}{' '}
+              {props.hit ? t('Request time') : recordTimeLabel}{' '}
               {dayjs
                 .unix(props.record.created_at)
                 .format('YYYY-MM-DD HH:mm:ss')}
@@ -217,6 +237,7 @@ export function RecordSheet(props: {
               {query.data && !query.isError && (
                 <RecordContent
                   record={query.data}
+                  hitSummary={props.hit?.summary}
                   requestNumber={props.privacyHit ? undefined : 1}
                 />
               )}

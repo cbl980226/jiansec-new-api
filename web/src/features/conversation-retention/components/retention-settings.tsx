@@ -44,7 +44,7 @@ export function RetentionFields() {
   )
   return (
     <>
-      <div className='divide-y'>
+      <div className='divide-y rounded-lg border px-5 py-3'>
         {(['retention_days', 'body_retention_days'] as const).map((name) => (
           <FormField
             key={name}
@@ -105,6 +105,21 @@ export function RetentionFields() {
           'Choose 1–3650 days. Body retention cannot exceed record retention.'
         )}
       </p>
+      <section className='bg-muted/40 mt-6 space-y-2 rounded-lg border p-5 text-sm'>
+        <h3 className='font-medium'>
+          {t('What remains after conversation bodies expire?')}
+        </h3>
+        <p>
+          {t(
+            'For example, if records are kept for 30 days and bodies for 7, days 8–30 show the request time, model and handling result, without the original text.'
+          )}
+        </p>
+        <p className='text-muted-foreground text-xs'>
+          {t(
+            'Original content replaced before sending follows the same body retention period.'
+          )}
+        </p>
+      </section>
     </>
   )
 }

@@ -29,6 +29,7 @@ import {
   privacyEvidenceKey,
   privacyEvidenceSource,
   privacyActionColors,
+  privacyActionBackgrounds,
   privacyActionLabels,
 } from '../audit-policy'
 import type {
@@ -36,14 +37,6 @@ import type {
   ConversationAudit,
   PrivacyHitAction,
 } from '../types'
-
-const actionBackground = {
-  observed: 'bg-info/10',
-  replaced: 'bg-success/10',
-  blocked: 'bg-destructive/10',
-  mixed: 'bg-warning/10',
-  unknown: 'bg-muted',
-} satisfies Record<PrivacyHitAction, string>
 
 const outboundStatusLabel = {
   clear: 'No sensitive data detected in outbound content',
@@ -181,8 +174,9 @@ export function AuditResult(
   for (const finding of findings) {
     let source: string = privacyEvidenceSource(finding.role)
     if (finding.path === 'reply') source = 'reply'
-    if (finding.path === 'egress' || finding.path.startsWith('egress/'))
-      {source = 'egress'}
+    if (finding.path === 'egress' || finding.path.startsWith('egress/')) {
+      source = 'egress'
+    }
     const entries = findingSources.get(source) ?? []
     entries.push(finding)
     findingSources.set(source, entries)
@@ -243,7 +237,7 @@ export function AuditResult(
               type='badge'
               label={t(privacyActionLabels[action])}
               variant={privacyActionColors[action]}
-              className={actionBackground[action]}
+              className={privacyActionBackgrounds[action]}
             />
           )}
         </div>

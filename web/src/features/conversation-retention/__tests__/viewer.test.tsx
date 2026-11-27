@@ -38,7 +38,7 @@ import { getUserAvatarStyle } from '@/lib/avatar'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { ConversationRetention } from '..'
-import type { AuditPolicy, ConversationDetail } from '../types'
+import type { AuditPolicy, AuditSettings, ConversationDetail } from '../types'
 
 const basicRecord: ConversationDetail = {
   id: 1,
@@ -1168,22 +1168,48 @@ it('saves retention periods and audit policy edits together from the audit viewe
     await screen.findByRole('dialog', { name: 'Edit exception' })
   )
   await userEvent.selectOptions(
-    editor.getByRole('combobox', { name: 'Action' }),
+    editor.getByRole('combobox', { name: 'Handling action' }),
     'block'
   )
   await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
-  await userEvent.click(dialog.getByRole('button', { name: /Detection rules/ }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Back to privacy filter' })
+  )
+  await userEvent.click(
+    dialog.getByRole('button', { name: /Detection method/ })
+  )
+  await userEvent.click(dialog.getByRole('radio', { name: 'Custom rules' }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Manage enterprise rules' })
+  )
+  expect(dialog.getByText('No detection types have been added.')).toBeVisible()
+  expect(dialog.queryAllByRole('switch')).toHaveLength(0)
   await userEvent.click(dialog.getByRole('button', { name: 'Add rule' }))
+  const rule = within(await screen.findByRole('dialog', { name: 'Add rule' }))
   await userEvent.type(
-    dialog.getByRole('textbox', { name: 'Name' }),
+    rule.getByRole('textbox', { name: 'Rule name' }),
     'Client report'
   )
-  fireEvent.change(
-    dialog.getByRole('textbox', { name: 'Regular expression' }),
-    {
-      target: { value: 'RPT-[0-9]+' },
-    }
+  const typeSelect = rule.getByRole('combobox', { name: 'Detection type' })
+  expect(typeSelect).toHaveValue('')
+  await userEvent.click(rule.getByRole('button', { name: 'Apply' }))
+  expect(typeSelect).toHaveFocus()
+  expect(typeSelect).toHaveAttribute('aria-invalid', 'true')
+  expect(typeSelect).toHaveAccessibleDescription('Choose a detection type')
+  await userEvent.selectOptions(
+    rule.getByRole('combobox', { name: 'Detection type' }),
+    'add-type'
   )
+  const addType = within(
+    await screen.findByRole('dialog', { name: 'Add type' })
+  )
+  await userEvent.type(addType.getByLabelText('Type name'), 'Client reports')
+  await userEvent.click(addType.getByRole('button', { name: 'Add' }))
+  fireEvent.change(
+    rule.getByRole('textbox', { name: 'Match format (regular expression)' }),
+    { target: { value: 'RPT-[0-9]+' } }
+  )
+  await userEvent.click(rule.getByRole('button', { name: 'Apply' }))
   await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
   await waitFor(() =>
     expect(put).toHaveBeenCalledWith(
@@ -1191,7 +1217,15 @@ it('saves retention periods and audit policy edits together from the audit viewe
       {
         policy: {
           ...basePolicy,
+          detector: 'regex',
+          regex_source: 'custom',
+          astrlink_guard: {
+            enabled: false,
+            categories: ['private_person', 'private_address'],
+          },
+          allowlist: [],
           default_mode: 'audit',
+          rule_types: { 'custom:Client reports': true },
           exceptions: [
             { scope: 'account_group', value: 'engineering', mode: 'block' },
           ],
@@ -1199,7 +1233,7 @@ it('saves retention periods and audit policy edits together from the audit viewe
             {
               name: 'Client report',
               pattern: 'RPT-[0-9]+',
-              category: 'custom',
+              category: 'custom:Client reports',
             },
           ],
         },
@@ -1209,49 +1243,44 @@ it('saves retention periods and audit policy edits together from the audit viewe
   )
 })
 
-it('returns to enterprise rules and marks invalid fields when saving on another tab', async () => {
+it('keeps invalid enterprise rule edits in the editor until a unique rule and pattern are applied', async () => {
   mockAuditSettingsReads({
-    default_mode: 'off',
+    regex_source: 'custom',
     rules: [{ name: 'Client report', pattern: 'RPT', category: 'custom' }],
   })
   const put = vi.spyOn(api, 'put')
   renderViewer()
-  await userEvent.click(
-    await screen.findByRole('button', { name: 'Audit settings' })
-  )
-  const dialog = within(
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const settings = within(
     await screen.findByRole('dialog', { name: 'Audit settings' })
   )
   await userEvent.click(
-    await dialog.findByRole('button', { name: /Detection rules/ })
+    await settings.findByRole('button', { name: /Detection rules/ })
   )
-  await userEvent.click(await dialog.findByRole('button', { name: 'Add rule' }))
+  await userEvent.click(settings.getByRole('button', { name: 'Add rule' }))
+  const editor = within(await screen.findByRole('dialog', { name: 'Add rule' }))
   await userEvent.type(
-    dialog.getAllByRole('textbox', { name: 'Name' })[1],
+    editor.getByRole('textbox', { name: 'Rule name' }),
     ' Client report '
   )
-  await userEvent.type(
-    dialog.getAllByRole('textbox', { name: 'Regular expression' })[1],
-    '   '
-  )
-  await userEvent.click(dialog.getByRole('tab', { name: 'Retention period' }))
-  await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
-  await dialog.findByRole('tabpanel', { name: 'Privacy filtering' })
-  const name = dialog.getAllByRole('textbox', { name: 'Name' })[1]
-  const pattern = dialog.getAllByRole('textbox', {
-    name: 'Regular expression',
-  })[1]
-  await waitFor(() => expect(name).toHaveAttribute('aria-invalid', 'true'))
-  expect(name).toHaveFocus()
-  expect(name).toHaveAccessibleDescription('Rule names must be unique')
-  expect(pattern).toHaveAttribute('aria-invalid', 'true')
-  expect(pattern).toHaveAccessibleDescription('Required')
+  await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
+  expect(
+    editor.getByRole('textbox', { name: 'Rule name' })
+  ).toHaveAccessibleDescription('Rule names must be unique')
+  expect(
+    editor.getByRole('textbox', { name: 'Match format (regular expression)' })
+  ).toHaveAccessibleDescription('Required')
+  await userEvent.click(editor.getByRole('button', { name: 'Cancel' }))
+  expect(
+    settings.getAllByRole('button', { name: 'Edit Client report' })
+  ).toHaveLength(1)
   expect(put).not.toHaveBeenCalled()
 })
 
 it('focuses the rule pattern rejected by the server after saving from another tab', async () => {
   mockAuditSettingsReads({
     default_mode: 'audit',
+    regex_source: 'custom',
     rules: [{ name: 'Client report', pattern: 'RPT', category: 'custom' }],
   })
   vi.spyOn(api, 'put').mockResolvedValue({
@@ -1269,19 +1298,52 @@ it('focuses the rule pattern rejected by the server after saving from another ta
   await userEvent.click(
     await dialog.findByRole('button', { name: /Detection rules/ })
   )
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Edit Client report' })
+  )
+  const initial = within(
+    await screen.findByRole('dialog', { name: 'Edit rule' })
+  )
   fireEvent.change(
-    dialog.getByRole('textbox', { name: 'Regular expression' }),
+    initial.getByRole('textbox', { name: 'Match format (regular expression)' }),
     { target: { value: 'RPT(' } }
   )
+  await userEvent.click(initial.getByRole('button', { name: 'Apply' }))
   await userEvent.click(dialog.getByRole('tab', { name: 'Retention period' }))
   await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
-  const rules = within(
-    await dialog.findByRole('tabpanel', { name: 'Privacy filtering' })
-  )
-  const pattern = rules.getByRole('textbox', { name: 'Regular expression' })
+  const rules = within(await screen.findByRole('dialog', { name: 'Edit rule' }))
+  const pattern = rules.getByRole('textbox', {
+    name: 'Match format (regular expression)',
+  })
   await waitFor(() => expect(pattern).toHaveFocus())
   expect(pattern).toHaveAttribute('aria-invalid', 'true')
   expect(pattern).toHaveValue('RPT(')
+})
+
+it('returns to the empty replacement field when saving from the overview', async () => {
+  mockAuditSettingsReads({ ...basePolicy, default_mode: 'replace' })
+  const put = vi.spyOn(api, 'put')
+  renderViewer()
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const settings = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await settings.findByRole('button', { name: /Replacement settings/ })
+  )
+  await userEvent.clear(
+    settings.getByRole('textbox', { name: 'Default replacement text' })
+  )
+  await userEvent.click(
+    settings.getByRole('button', { name: 'Back to privacy filter' })
+  )
+  await userEvent.click(settings.getByRole('button', { name: 'Save' }))
+  const field = await settings.findByRole('textbox', {
+    name: 'Default replacement text',
+  })
+  expect(field).toHaveAttribute('aria-invalid', 'true')
+  await waitFor(() => expect(field).toHaveFocus())
+  expect(put).not.toHaveBeenCalled()
 })
 
 it('discards the audit policy draft when the administrator cancels and reopens settings', async () => {
@@ -2265,6 +2327,68 @@ it('reveals a focused original match below the folded preview and shows its rule
   )
 })
 
+it('selects one detector and retains separate rule and model choices when switching back', async () => {
+  mockAuditSettingsReads(basePolicy)
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => ({
+    data: { success: true, data },
+  }))
+  renderViewer()
+  await userEvent.click(screen.getByRole('button', { name: 'Audit settings' }))
+  const dialog = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await dialog.findByRole('button', { name: /Detection method/ })
+  )
+  expect(
+    dialog.getByRole('radio', { name: 'Regular expressions' })
+  ).toBeChecked()
+  await userEvent.click(dialog.getByRole('radio', { name: 'Custom rules' }))
+  await userEvent.click(dialog.getByRole('radio', { name: 'Local model' }))
+  expect(
+    dialog.queryByRole('radio', { name: 'Custom rules' })
+  ).not.toBeInTheDocument()
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Select model categories' })
+  )
+  expect(dialog.getAllByRole('checkbox')).toHaveLength(10)
+  await userEvent.click(
+    dialog.getByRole('checkbox', {
+      name: 'Passwords, keys and other credentials',
+    })
+  )
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Change detection method' })
+  )
+  await userEvent.click(
+    dialog.getByRole('radio', { name: 'Regular expressions' })
+  )
+  expect(dialog.getByRole('radio', { name: 'Custom rules' })).toBeChecked()
+  await userEvent.click(dialog.getByRole('radio', { name: 'Built-in rules' }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Select built-in categories' })
+  )
+  expect(dialog.getAllByRole('checkbox')).toHaveLength(7)
+  await userEvent.click(dialog.getByRole('checkbox', { name: 'Phone number' }))
+  await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/conversation-retention/audit-settings',
+      expect.objectContaining({
+        policy: expect.objectContaining({
+          detector: 'regex',
+          regex_source: 'builtin',
+          categories: basePolicy.categories.filter((x) => x !== 'phone'),
+          astrlink_guard: {
+            enabled: false,
+            categories: ['private_person', 'private_address', 'common_secret'],
+          },
+        }),
+      })
+    )
+  )
+})
+
 it('previews overlapping request exceptions without reply masking controls', async () => {
   const savedReplySetting = { mask_replies: true }
   mockAuditSettingsReads({
@@ -2300,7 +2424,9 @@ it('previews overlapping request exceptions without reply masking controls', asy
   expect(
     dialog.queryByLabelText('Returned to the user')
   ).not.toBeInTheDocument()
-  await userEvent.click(dialog.getByRole('button', { name: /Detection rules/ }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Back to privacy filter' })
+  )
   await userEvent.click(
     dialog.getByRole('button', { name: /Replacement settings/ })
   )
@@ -2308,15 +2434,80 @@ it('previews overlapping request exceptions without reply masking controls', asy
     dialog.getByRole('textbox', { name: 'Default replacement text' }),
     { target: { value: 'tel:13900000000' } }
   )
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Back to privacy filter' })
+  )
+  await userEvent.click(
+    dialog.getByRole('button', { name: /View handling example/ })
+  )
+  await userEvent.click(dialog.getByRole('button', { name: '#17' }))
   expect(dialog.getByLabelText('Sent to the model')).toHaveTextContent(
     'Not sent'
   )
   expect(
     dialog.getByText('Outbound content contains sensitive data')
   ).toBeVisible()
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Back to privacy filter' })
+  )
+  await userEvent.click(dialog.getByRole('button', { name: /Detection rules/ }))
   await userEvent.click(dialog.getByRole('checkbox', { name: 'Phone number' }))
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Back to privacy filter' })
+  )
+  await userEvent.click(
+    dialog.getByRole('button', { name: /View handling example/ })
+  )
   expect(dialog.getByLabelText('Sent to the model')).toHaveTextContent(
     '13800000000'
+  )
+})
+
+it('keeps both existing regex sources on a retention save until the administrator selects one', async () => {
+  mockAuditSettingsReads({
+    detector: 'regex',
+    rules: [
+      { name: 'Staff number', category: 'custom', pattern: 'EMP-[0-9]+' },
+    ],
+  })
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => ({
+    data: { success: true, data },
+  }))
+  renderViewer()
+  const trigger = screen.getByRole('button', { name: 'Audit settings' })
+  await userEvent.click(trigger)
+  const first = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  expect(
+    await first.findByRole('button', {
+      name: /Detection method.*Built-in and custom rules/,
+    })
+  ).toBeVisible()
+  await userEvent.click(first.getByRole('tab', { name: 'Retention period' }))
+  fireEvent.change(
+    first.getByRole('spinbutton', { name: 'Conversation body retention' }),
+    { target: { value: '5' } }
+  )
+  await userEvent.click(first.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(
+    (put.mock.calls[0][1] as AuditSettings).policy.regex_source
+  ).toBeUndefined()
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  await userEvent.click(trigger)
+  const next = within(
+    await screen.findByRole('dialog', { name: 'Audit settings' })
+  )
+  await userEvent.click(
+    await next.findByRole('button', { name: /Detection method/ })
+  )
+  expect(next.getByRole('radio', { name: 'Built-in rules' })).not.toBeChecked()
+  await userEvent.click(next.getByRole('radio', { name: 'Custom rules' }))
+  await userEvent.click(next.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+  expect((put.mock.calls[1][1] as AuditSettings).policy.regex_source).toBe(
+    'custom'
   )
 })
 
@@ -2368,7 +2559,20 @@ it('preserves legacy policy when saving retention and removes legacy fields only
   await waitFor(() =>
     expect(put).toHaveBeenLastCalledWith(
       '/api/conversation-retention/audit-settings',
-      { policy: { ...basePolicy, default_mode: 'replace' }, retention }
+      {
+        policy: {
+          ...basePolicy,
+          detector: 'regex',
+          regex_source: 'builtin',
+          allowlist: [],
+          astrlink_guard: {
+            enabled: false,
+            categories: ['private_person', 'private_address'],
+          },
+          default_mode: 'replace',
+        },
+        retention,
+      }
     )
   )
 })
@@ -2385,6 +2589,9 @@ it('selects an exception from the user list group cache and accepts an unlisted 
   await userEvent.click(
     await settings.findByRole('button', { name: /Scope exceptions/ })
   )
+  expect(
+    settings.getByRole('columnheader', { name: 'Handling action' })
+  ).toBeVisible()
   await userEvent.click(settings.getByRole('button', { name: 'Add exception' }))
   const editor = within(
     await screen.findByRole('dialog', { name: 'Add exception' })
@@ -2403,7 +2610,7 @@ it('selects an exception from the user list group cache and accepts an unlisted 
     await screen.findByRole('dialog', { name: 'Add exception' })
   )
   await userEvent.selectOptions(
-    channelEditor.getByRole('combobox', { name: 'Scope' }),
+    channelEditor.getByRole('combobox', { name: 'Applies to' }),
     'channel'
   )
   await userEvent.type(
@@ -2411,9 +2618,7 @@ it('selects an exception from the user list group cache and accepts an unlisted 
     '101'
   )
   await userEvent.click(channelEditor.getByRole('button', { name: 'Apply' }))
-  expect(settings.getByRole('button', { name: 'Edit 101' })).toHaveTextContent(
-    '#101'
-  )
+  expect(settings.getByRole('cell', { name: '#101' })).toBeVisible()
 })
 
 it('previews both the full model name and its base model policy', async () => {
@@ -2480,7 +2685,7 @@ it('finds channels outside the first page by name and resolves saved channel IDs
     await screen.findByRole('dialog', { name: 'Add exception' })
   )
   await userEvent.selectOptions(
-    editor.getByRole('combobox', { name: 'Scope' }),
+    editor.getByRole('combobox', { name: 'Applies to' }),
     'channel'
   )
   await userEvent.type(
@@ -2492,9 +2697,7 @@ it('finds channels outside the first page by name and resolves saved channel IDs
   )
   await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
   expect(dlg.getByRole('button', { name: 'Edit 243' })).toBeVisible()
-  expect(dlg.getByRole('button', { name: 'Edit 171' })).toHaveTextContent(
-    'Saved endpoint'
-  )
+  expect(dlg.getByRole('cell', { name: /Saved endpoint/ })).toBeVisible()
 })
 
 it('shows actual reply evidence when request filtering is off', async () => {
@@ -2541,5 +2744,408 @@ it('labels the phone-only result when other enabled rules can block the replacem
   expect(dlg.queryByLabelText('Sent to the model')).toBeNull()
   expect(dlg.getByLabelText('Phone rule result')).toHaveTextContent(
     'help@example.org'
+  )
+})
+
+it('previews unsaved allowlist entries without saving and clears stale results after editing the sample', async () => {
+  mockAuditSettingsReads({ default_mode: 'replace' })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        mode: 'replace',
+        disposition: 'pass',
+        output: 'team@example.com',
+        matches: [
+          {
+            start: 0,
+            end: 16,
+            category: 'email',
+            rule: 'email',
+            source: 'builtin',
+            allowlist_type: 'exact',
+          },
+        ],
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put')
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(
+    await screen.findByRole('button', { name: 'Audit settings' })
+  )
+  const dialog = within(await screen.findByRole('dialog'))
+  await user.click(
+    await dialog.findByRole('button', { name: /Redaction allowlist/ })
+  )
+  await user.type(
+    dialog.getByRole('textbox', { name: 'Match value' }),
+    'team@example.com'
+  )
+  await user.click(dialog.getByRole('button', { name: 'Add to allowlist' }))
+  expect(dialog.getByText('team@example.com')).toBeVisible()
+  await user.click(
+    dialog.getByRole('button', { name: 'Back to privacy filter' })
+  )
+  await user.click(dialog.getByRole('button', { name: /Dry run/ }))
+  const input = dialog.getByRole('textbox', { name: 'Test text' })
+  fireEvent.change(input, { target: { value: 'team@example.com' } })
+  await user.click(dialog.getByRole('button', { name: 'Run detection' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/conversation-retention/audit-policy/preview',
+      expect.objectContaining({
+        text: 'team@example.com',
+        policy: expect.objectContaining({
+          allowlist: [{ type: 'exact', value: 'team@example.com' }],
+        }),
+      })
+    )
+  )
+  expect(await dialog.findByText('Kept by allowlist')).toBeVisible()
+  fireEvent.change(input, { target: { value: 'changed' } })
+  expect(dialog.queryByText('Kept by allowlist')).not.toBeInTheDocument()
+  expect(put).not.toHaveBeenCalled()
+})
+
+it('resolves base model settings before a dry run and identifies each matching enterprise rule', async () => {
+  const modified = 'sample-model@effort:high'
+  mockAuditSettingsReads({
+    detector: 'regex',
+    regex_source: 'custom',
+    default_mode: 'audit',
+    rules: [
+      { name: 'Service token', category: 'api_key', pattern: 'SRV' },
+      { name: 'Shared token', category: 'api_key', pattern: 'SRV' },
+    ],
+    exceptions: [
+      { scope: 'model', value: 'sample-model', mode: 'block' },
+      { scope: 'model', value: modified, mode: 'audit' },
+    ],
+  })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        mode: 'block',
+        disposition: 'pass',
+        output: 'SRV',
+        matches: ['Service token', 'Shared token'].map((rule) => ({
+          start: 0,
+          end: 3,
+          category: 'api_key',
+          rule,
+          source: 'custom',
+          allowlist_type: 'exact',
+        })),
+      },
+    },
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(
+    await screen.findByRole('button', { name: 'Audit settings' })
+  )
+  const dlg = within(await screen.findByRole('dialog'))
+  await user.click(await dlg.findByRole('button', { name: /Dry run/ }))
+  await user.click(dlg.getByRole('button', { name: new RegExp(modified) }))
+  expect(dlg.getByText('Block before sending')).toBeVisible()
+  fireEvent.change(dlg.getByRole('textbox', { name: 'Test text' }), {
+    target: { value: 'SRV' },
+  })
+  await user.click(dlg.getByRole('button', { name: 'Run detection' }))
+  const result = within(
+    await dlg.findByRole('region', { name: 'Detection result' })
+  )
+  const rows = await result.findAllByRole('listitem')
+  expect(rows).toHaveLength(2)
+  for (const [index, name] of ['Service token', 'Shared token'].entries()) {
+    expect(rows[index]).toHaveTextContent(name)
+    expect(rows[index]).toHaveTextContent('API key')
+    expect(rows[index]).toHaveTextContent('Custom rules')
+    expect(rows[index]).toHaveTextContent('Exact match')
+  }
+})
+
+it('opens a request from combined hit statistics, shows its sources, and preserves the independent time filter', async () => {
+  const request = {
+    record_id: 18,
+    request_id: 'internal-only',
+    title: 'Check delivery',
+    username: 'alice',
+    group: 'support',
+    model: 'gpt-test',
+    created_at: 1788600600,
+    action: 'replaced',
+    hit_count: 2,
+    sources: ['builtin', 'local_model'],
+    rules: [],
+  }
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url.endsWith('/audit-settings')) {
+      return {
+        data: { success: true, data: { policy: basePolicy, retention } },
+      }
+    }
+    const inCategory = Boolean(
+      (config?.params as { category?: string } | undefined)?.category
+    )
+    if (url.endsWith('/rule-type-stats')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            request_count: 1,
+            types: [
+              {
+                category: 'email',
+                request_count: 1,
+                hit_count: 2,
+                rule_count: 0,
+              },
+            ],
+            rules: [],
+            requests: inCategory ? [request] : [],
+            total: inCategory ? 1 : 0,
+          },
+        },
+      }
+    }
+    if (url.endsWith('/records/18')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...basicRecord,
+            id: 18,
+            conversation_key: 'shared',
+            input: [
+              { kind: 'text', role: 'user', text: 'Original request text' },
+            ],
+          },
+        },
+      }
+    }
+    return {
+      data: {
+        success: true,
+        data: url.endsWith('/models') ? [] : { items: [], total: 0 },
+      },
+    }
+  })
+  renderViewer()
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('tab', { name: 'Hit statistics' }))
+  const source = await screen.findByRole('combobox', {
+    name: 'Detection source',
+  })
+  expect(source).toHaveValue('all')
+  await user.click(await screen.findByRole('tab', { name: 'All' }))
+  await user.click(await screen.findByRole('button', { name: 'View details' }))
+  const summary = await screen.findByRole('button', { name: 'Check delivery' })
+  expect(screen.queryByText('internal-only')).not.toBeInTheDocument()
+  expect(get).toHaveBeenCalledWith(
+    '/api/conversation-retention/rule-type-stats',
+    {
+      params: expect.objectContaining({
+        source: 'all',
+        period: 'all',
+        category: 'email',
+      }),
+    }
+  )
+  const requestRow = within(screen.getByRole('row', { name: /Check delivery/ }))
+  expect(requestRow.getByText('Built-in regex')).toBeVisible()
+  expect(requestRow.getByText('Local model')).toBeVisible()
+  expect(get).not.toHaveBeenCalledWith('/api/conversation-retention/records/18')
+  summary.focus()
+  await user.keyboard('{Enter}')
+  const sheet = await screen.findByRole('dialog', { name: 'Check delivery' })
+  expect(await within(sheet).findByText('Original request text')).toBeVisible()
+  expect(sheet).toHaveTextContent('Local model')
+  await user.keyboard('{Escape}')
+  expect(screen.getByRole('tab', { name: 'All', selected: true })).toBeVisible()
+  await waitFor(() => expect(summary).toHaveFocus())
+  await user.click(screen.getByRole('button', { name: 'Hit statistics' }))
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Detection source' }),
+    'local_model'
+  )
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/conversation-retention/rule-type-stats',
+      {
+        params: expect.objectContaining({
+          source: 'local_model',
+          period: 'all',
+        }),
+      }
+    )
+  )
+})
+
+it('shares a new type across enterprise rules and keeps the draft during a statistics visit', async () => {
+  const rules = ['EMP', 'EXT'].map((name) => ({
+    name,
+    pattern: `${name}-[0-9]+`,
+    category: 'custom' as const,
+  }))
+  const saved = {
+    ...basePolicy,
+    detector: 'regex',
+    regex_source: 'custom',
+    rules,
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url.endsWith('/audit-settings')) {
+      return { data: { success: true, data: { policy: saved, retention } } }
+    }
+    if (url.endsWith('/models') || url === '/api/group/') {
+      return { data: { success: true, data: [] } }
+    }
+    if (url.endsWith('/rule-type-stats')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            types: [],
+            requests: [],
+            rules: [],
+            total: 0,
+            request_count: 0,
+          },
+        },
+      }
+    }
+    return { data: { success: true, data: { items: [], total: 0 } } }
+  })
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => ({
+    data: { success: true, data },
+  }))
+  renderViewer(10, undefined, { openRetentionSettings: true })
+  await screen.findByRole('dialog', { name: 'Audit settings' })
+  const settings = () =>
+    within(screen.getByRole('dialog', { name: 'Audit settings' }))
+  await userEvent.click(
+    await settings().findByRole('tab', { name: 'Privacy filtering' })
+  )
+  await userEvent.click(
+    await settings().findByRole('button', { name: /Detection rules/ })
+  )
+  await userEvent.click(settings().getByRole('button', { name: 'Add type' }))
+  const add = within(screen.getByRole('dialog', { name: 'Add type' }))
+  await userEvent.type(add.getByLabelText('Type name'), 'Staff IDs')
+  await userEvent.click(add.getByRole('button', { name: 'Add' }))
+  for (const name of ['EMP', 'EXT']) {
+    await userEvent.click(
+      settings().getByRole('button', { name: `Edit ${name}` })
+    )
+    const editor = within(screen.getByRole('dialog', { name: 'Edit rule' }))
+    await userEvent.selectOptions(
+      editor.getByLabelText('Detection type'),
+      'custom:Staff IDs'
+    )
+    await userEvent.click(editor.getByRole('button', { name: 'Apply' }))
+  }
+  await userEvent.click(settings().getByRole('switch', { name: 'Staff IDs' }))
+  await userEvent.click(
+    settings().getByRole('button', { name: 'View hit statistics' })
+  )
+  expect(
+    await screen.findByRole('tab', { name: 'Hit statistics', selected: true })
+  ).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Back to detection rules' })
+  )
+  expect(
+    await settings().findByRole('switch', { name: 'Staff IDs' })
+  ).not.toBeChecked()
+  await userEvent.click(settings().getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/conversation-retention/audit-settings',
+      expect.objectContaining({
+        policy: expect.objectContaining({
+          rule_types: expect.objectContaining({ 'custom:Staff IDs': false }),
+          rules: rules.map((r) => ({ ...r, category: 'custom:Staff IDs' })),
+        }),
+      })
+    )
+  )
+})
+
+it('removes empty rule types directly and confirms deleting a type with its rules', async () => {
+  const staff = 'custom:Staff'
+  const project = 'custom:Project'
+  const unused = 'custom:Unused'
+  const retained = { name: 'Project code', pattern: 'PRJ', category: project }
+  const original = [
+    { name: 'Employees', pattern: 'EMP', category: staff },
+    { name: 'Contractors', pattern: 'EXT', category: staff },
+    retained,
+  ]
+  mockAuditSettingsReads({
+    detector: 'regex',
+    regex_source: 'custom',
+    rules: original,
+    rule_types: { [staff]: false, [project]: true, [unused]: true },
+  })
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => ({
+    data: { success: true, data },
+  }))
+  renderViewer()
+  const open = async () => {
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Audit settings' })
+    )
+    const dlg = within(
+      await screen.findByRole('dialog', { name: 'Audit settings' })
+    )
+    await userEvent.click(
+      await dlg.findByRole('button', { name: /Detection rules/ })
+    )
+    return dlg
+  }
+  let dlg = await open()
+  await userEvent.click(dlg.getByRole('button', { name: 'Delete type Unused' }))
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(dlg.queryByRole('switch', { name: 'Unused' })).toBeNull()
+  await userEvent.click(dlg.getByRole('button', { name: 'Delete type Staff' }))
+  let confirm = within(await screen.findByRole('alertdialog'))
+  expect(confirm.getByText('Employees')).toBeVisible()
+  expect(confirm.getByText('Contractors')).toBeVisible()
+  expect(confirm.queryByText('Project code')).toBeNull()
+  await userEvent.click(confirm.getByRole('button', { name: 'Cancel' }))
+  expect(dlg.getByRole('button', { name: 'Edit Employees' })).toBeVisible()
+  await userEvent.click(dlg.getByRole('button', { name: 'Delete type Staff' }))
+  confirm = within(await screen.findByRole('alertdialog'))
+  await userEvent.click(
+    confirm.getByRole('button', { name: 'Delete type and rules' })
+  )
+  expect(dlg.queryByRole('button', { name: 'Edit Contractors' })).toBeNull()
+  expect(dlg.getByRole('button', { name: 'Edit Project code' })).toBeVisible()
+  await userEvent.click(dlg.getByRole('button', { name: 'Cancel' }))
+  expect(put).not.toHaveBeenCalled()
+  dlg = await open()
+  expect(dlg.getByRole('switch', { name: 'Unused' })).toBeChecked()
+  await userEvent.click(dlg.getByRole('button', { name: 'Delete type Staff' }))
+  await userEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Delete type and rules',
+    })
+  )
+  await userEvent.click(dlg.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/conversation-retention/audit-settings',
+      expect.objectContaining({
+        policy: expect.objectContaining({
+          rules: [retained],
+          rule_types: { [project]: true, [unused]: true },
+        }),
+      })
+    )
   )
 })

@@ -344,6 +344,7 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			conversationRoute.GET("/records", controller.ListConversationRecords)
 			conversationRoute.GET("/privacy-hits", controller.ListConversationPrivacyHits)
+			conversationRoute.GET("/rule-type-stats", controller.ListConversationRuleStats)
 			conversationRoute.GET("/models", controller.ListConversationModels)
 			conversationRoute.GET("/records/:id", controller.GetConversationRecord)
 			conversationRoute.GET("/sessions/:key/records", controller.ListConversationSession)
@@ -353,6 +354,7 @@ func SetApiRouter(router *gin.Engine) {
 			conversationRoute.GET("/audit-settings", controller.GetConversationAuditSettings)
 			conversationRoute.PUT("/audit-settings", controller.UpdateConversationAuditSettings)
 			conversationRoute.GET("/audit-policy", controller.GetConversationAuditPolicy)
+			conversationRoute.POST("/audit-policy/preview", controller.PreviewConversationAuditPolicy)
 			conversationRoute.PUT("/audit-policy", controller.UpdateConversationAuditPolicy)
 			conversationRoute.POST("/cleanup", controller.CreateConversationCleanup)
 			conversationRoute.GET("/cleanup/:id", controller.GetConversationCleanup)

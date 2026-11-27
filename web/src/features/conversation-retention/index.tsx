@@ -22,7 +22,6 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { AuditSettingsDialog } from './components/audit-policy-settings'
 import { RecordList } from './components/record-list'
 
 export function ConversationRetention(props: {
@@ -40,5 +39,5 @@ export function ConversationRetention(props: {
       </Alert>
     )
   }
-  return <RecordList auditSettings={<AuditSettingsDialog {...props} />} />
+  return <RecordList {...props} />
 }

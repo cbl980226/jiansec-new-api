@@ -294,6 +294,76 @@ function collectTexts(body) {
   return fields;
 }
 
+// Only end-user text and tool outputs enter the model. In particular, Claude
+// document sources, model history and Responses tool arguments stay out.
+export function collectGuardTexts(body, format) {
+  const fields = [];
+  if (!isObject(body)) return fields;
+  if (format === "openai" || format === "claude") {
+    if (!Array.isArray(body.messages)) return fields;
+    for (let i = 0; i < body.messages.length; i++) {
+      const message = body.messages[i];
+      if (!isObject(message)) continue;
+      const role = message.role;
+      if (role !== "user" && !(format === "openai" && (role === "tool" || role === "function"))) continue;
+      collectGuardContent(fields, "/messages/" + i + "/content", message.content, role, format);
+    }
+  } else if (format === "openai_responses") {
+    if (typeof body.input === "string") pushGuardText(fields, "/input", body.input, "user");
+    if (!Array.isArray(body.input)) return fields;
+    for (let i = 0; i < body.input.length; i++) {
+      const item = body.input[i];
+      const path = "/input/" + i;
+      if (typeof item === "string") pushGuardText(fields, path, item, "user");
+      if (!isObject(item)) continue;
+      if (item.role === "user" && (item.type === undefined || item.type === "message")) {
+        collectGuardContent(fields, path + "/content", item.content, "user", format);
+      } else if (["function_call_output", "custom_tool_call_output", "local_shell_call_output", "apply_patch_call_output", "mcp_call"].includes(item.type)) {
+        collectGuardContent(fields, path + "/output", item.output, "tool", format);
+      } else if (item.type === "input_text" && item.role === undefined) {
+        pushGuardText(fields, path + "/text", item.text, "user");
+      } else if (item.type === "file_search_call" && Array.isArray(item.results)) {
+        for (let j = 0; j < item.results.length; j++) {
+          pushGuardText(fields, path + "/results/" + j + "/text", item.results[j]?.text, "tool");
+        }
+      } else if (item.type === "code_interpreter_call" && Array.isArray(item.outputs)) {
+        for (let j = 0; j < item.outputs.length; j++) {
+          const output = item.outputs[j];
+          if (output?.type === "logs") pushGuardText(fields, path + "/outputs/" + j + "/logs", output.logs, "tool");
+        }
+      } else if (item.type === "shell_call_output" && Array.isArray(item.output)) {
+        for (let j = 0; j < item.output.length; j++) {
+          const output = item.output[j];
+          if (!isObject(output)) continue;
+          for (const stream of ["stdout", "stderr"]) pushGuardText(fields, path + "/output/" + j + "/" + stream, output[stream], "tool");
+        }
+      }
+    }
+  }
+  return fields;
+}
+
+function pushGuardText(fields, path, text, role) {
+  if (typeof text === "string" && text && !MEDIA_PLACEHOLDER.test(text)) fields.push({ path, text, role });
+}
+
+function collectGuardContent(fields, path, content, role, format) {
+  if (!Array.isArray(content)) {
+    pushGuardText(fields, path, content, role);
+    return;
+  }
+  for (let i = 0; i < content.length; i++) {
+    const part = content[i];
+    const partPath = path + "/" + i;
+    if (!isObject(part)) continue;
+    if (part.type === "text" || (format === "openai_responses" && TEXT_PART_TYPES.includes(part.type))) {
+      pushGuardText(fields, partPath + "/text", part.text, role);
+    } else if (format === "claude" && role === "user" && part.type === "tool_result") {
+      collectGuardContent(fields, partPath + "/content", part.content, "tool", format);
+    }
+  }
+}
+
 // Built-in types in their fixed order, then the custom rules. A custom rule
 // without an id is named by its position in the list: rule-1, rule-2. Go-style
 // patterns often start with (?i); JavaScript takes it as a flag.
@@ -339,6 +409,7 @@ function activeRules(config) {
       keepPrefix: false,
       replacement: rule.replacement || defaultReplacement,
       explicitReplacement: Boolean(rule.replacement),
+      enterprise: true,
       count: 0,
     });
   }
@@ -346,27 +417,59 @@ function activeRules(config) {
 }
 
 function* ruleMatches(text, rule) {
+  if (rule.spans) {
+    for (const span of rule.spans) {
+      const match = [text.slice(span.start, span.end)];
+      match.index = span.start;
+      yield match;
+    }
+    return;
+  }
   const candidates = rule.matches ? rule.matches(text, rule.replacement) : text.matchAll(rule.regex);
   for (const match of candidates) {
     if (match[0] && (!rule.valid || rule.valid(match[0]))) yield match;
   }
 }
 
-function applyRule(text, rule) {
+function applyRule(text, rule, evidence) {
   let count = 0;
   let unchanged = 0;
   let cursor = 0;
   const parts = [];
+  const edits = evidence && evidence.trackChanges ? [] : null;
+  let shift = 0;
   for (const match of ruleMatches(text, rule)) {
     const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
     parts.push(text.slice(cursor, start), rule.replacement);
     cursor = match.index + match[0].length;
+    if (evidence) {
+      const category = rule.category === "ipv4" || rule.category === "ipv6" ? "ip" : rule.category;
+      const source = rule.enterprise ? "custom" : "builtin";
+      const location = start + ":" + cursor;
+      const key = source + ":" + category + ":" + location;
+      evidence.countMatch(
+        category, rule.enterprise ? rule.id : "", text.slice(start, cursor),
+        evidence.seen.has(key) ? 0 : 1, source, evidence.writable && text.slice(start, cursor) !== rule.replacement ? 1 : 0,
+        evidence.path, "", text, start, cursor,
+      );
+      evidence.seen.add(key);
+    }
+    if (edits && text.slice(start, cursor) !== rule.replacement) {
+      const offset = start + shift;
+      shift += rule.replacement.length - (cursor - start);
+      edits.push({ start: offset, end: offset + rule.replacement.length, shift });
+    }
     count++;
     if (text.slice(start, cursor) === rule.replacement) unchanged++;
   }
   if (!count) return { text: text, count: 0, unchanged: 0 };
   parts.push(text.slice(cursor));
-  return { text: parts.join(""), count, unchanged };
+  const output = parts.join("");
+  if (edits && edits.length && output !== text) {
+    evidence.countMatch("rewrite", evidence.path, text, output, JSON.stringify(edits));
+    evidence.seen.clear();
+  }
+  return { text: output, count, unchanged };
 }
 
 // Runs when an instance is saved, so a rule that cannot compile is refused
@@ -485,25 +588,36 @@ function inspectionRules(enterpriseRules, options, isServerIPv6) {
 
 // Used directly by the gateway with the embedded detector. Check every rule
 // against the original field, then apply the union of all matching ranges.
-export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6, retainedInputLengths, options) {
-  const rules = inspectionRules(enterpriseRules, options, isServerIPv6);
+export function inspectConversation(body, enterpriseRules, replace, checkMaskedText, isServerIPv6, retainedInputLengths, options, guardFields, matchAllowlist, wantPreview, countRule) {
+  const rules = guardFields ? [] : inspectionRules(enterpriseRules, options, isServerIPv6);
   const skipMask = checkMaskedText && (!options || options.replacement === AUDIT_MASK);
+  const preview = wantPreview ? [] : undefined;
+  const wireLayout = Array.isArray(body.messages) ? (body.system ? "system-messages" : "messages") : Array.isArray(body.contents) ? "contents" : "input";
   const findings = [];
   const changes = [];
   const inputRanges = {};
   const matchedCategories = new Set();
   let remainingRanges = MAX_INPUT_RANGES;
   let omitted = 0;
-  for (const field of collectTexts(body)) {
+  const fields = guardFields ? guardFields.map(field => ({
+    path: field.path,
+    role: field.role,
+    text: field.path.slice(1).split("/").reduce((value, key) => value[key], body),
+    rules: field.rules || [],
+  })) : collectTexts(body);
+  for (const field of fields) {
     const text = field.text;
     const boundaries = [];
     const ranges = [];
     // Only captured text prefixes consume range slots or need an omission flag.
     const retainedLength = retainedInputLengths ? retainedInputLengths[field.path] : 0;
     let rangesTruncated = false;
+    const countedSpans = countRule ? new Map() : null;
     const embeddedIPv4Ends = new Set();
-    for (const rule of rules) {
+    const fieldRules = field.rules || rules;
+    for (const rule of fieldRules) {
       const category = rule.category;
+      const source = rule.spans ? "local_model" : rule.enterprise ? "custom" : "builtin";
       let count = 0;
       let replaced = 0;
       for (const match of ruleMatches(text, rule)) {
@@ -518,8 +632,29 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
           const at = text.lastIndexOf(AUDIT_MASK, start);
           if (at >= 0 && end <= at + AUDIT_MASK.length) continue;
         }
-        count++;
         const prefix = rule.keepPrefix && match[1] ? match[1].length : 0;
+        const allowlistType = matchAllowlist ? matchAllowlist(category, text.slice(start + prefix, end)) : "";
+        if (preview) {
+          preview.push({
+            start: start + prefix, end, category, rule: rule.id,
+            source,
+            allowlist_type: allowlistType,
+          });
+        }
+        if (allowlistType) continue;
+        if (countedSpans) {
+          const bucket = category === "ipv4" || category === "ipv6" ? "ip" : category;
+          const sourceCategory = source + ":" + bucket;
+          let spans = countedSpans.get(sourceCategory);
+          if (!spans) {
+            spans = new Set();
+            countedSpans.set(sourceCategory, spans);
+          }
+          const location = (start + prefix) + ":" + end;
+          countRule(bucket, rule.enterprise ? rule.id : "", text.slice(start + prefix, end), spans.has(location) ? 0 : 1, source, replace && text.slice(start + prefix, end) !== rule.replacement ? 1 : 0, field.path, wireLayout, text, start + prefix, end);
+          spans.add(location);
+        }
+        count++;
         if (options && replace && text.slice(start + prefix, end) !== rule.replacement) replaced++;
         if (end <= retainedLength) {
           if (remainingRanges > 0) {
@@ -540,8 +675,10 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
       // plugin API. Continue checking and replacing every subsequent match.
       for (const [action, n] of [["observed", count - replaced], ["replaced", replaced]]) {
         if (!n) continue;
-        if (findings.length < MAX_AUDIT_FINDINGS) findings.push({ category, rule: rule.id, path: field.path, role: field.role || "", count: n, action });
-        else omitted++;
+        if (findings.length < MAX_AUDIT_FINDINGS) {
+          const finding = { category, rule: rule.id, source: rule.spans ? "astrlink_guard" : source, path: field.path, role: field.role || "", count: n, action };
+          findings.push(finding);
+        } else omitted++;
       }
     }
     if (ranges.length || rangesTruncated) inputRanges[field.path] = { ranges, ranges_truncated: rangesTruncated };
@@ -550,15 +687,16 @@ export function inspectConversation(body, enterpriseRules, replace, checkMaskedT
       if (masked !== text) changes.push({ path: field.path, text: masked });
     }
   }
-  return { findings, changes, omitted, inputRanges, matchedCategories: [...matchedCategories] };
+  return { findings, changes, omitted, preview, inputRanges, matchedCategories: [...matchedCategories] };
 }
 
 // redact applies every rule to text and returns the new text and the id of
 // the first rule that matched, "" when none did.
-function redact(rules, text, tally) {
+function redact(rules, text, tally, countMatch, path) {
   let first = "";
+  const evidence = countMatch ? { countMatch, path, seen: new Set(), trackChanges: true, writable: tally === null } : null;
   for (const rule of rules) {
-    const applied = applyRule(text, rule);
+    const applied = applyRule(text, rule, evidence);
     if (applied.count > 0 && first === "") first = rule.id;
     text = applied.text;
     rule.count += applied.count;
@@ -574,13 +712,13 @@ function redact(rules, text, tally) {
 // that rejects the request; off, the file goes as it is and the record says
 // it could not be rewritten. Images and files the request only names are
 // left alone.
-function redactAttachments(rules, finalCheck, effects) {
+function redactAttachments(rules, finalCheck, effects, countMatch) {
   for (const attachment of utils.attachments()) {
     if (!attachment.ref || attachment.kind !== "document") continue;
     const read = utils.mediaText(attachment.ref);
     if (!read || typeof read.text !== "string") continue;
     const rewritable = attachment.rewritable === true && !read.truncated;
-    const redacted = redact(rules, read.text, rewritable ? null : "unchanged");
+    const redacted = redact(rules, read.text, rewritable ? null : "unchanged", countMatch, attachment.ref);
     if (redacted.ruleId === "") continue;
     if (finalCheck !== "off" && !rewritable) return redacted.ruleId;
     effects.push({ type: "media.text", media: Number(attachment.ref.slice(7, -1)), text: redacted.text });
@@ -637,7 +775,7 @@ export function ingress(ctx, req) {
   if (rules.length === 0) return { action: "continue" };
   const changes = [];
   for (const field of collectTexts(req.body)) {
-    const text = redact(rules, field.text, changes.length >= MAX_PATCH_OPS ? "overflow" : null).text;
+    const text = redact(rules, field.text, changes.length >= MAX_PATCH_OPS ? "overflow" : null, ctx.countPrivacyMatch, field.path).text;
     if (text !== field.text) changes.push({ path: field.path, text: text });
   }
   let ops = changes.map((change) => ({ op: "replace", path: change.path, value: change.text }));
@@ -675,7 +813,7 @@ export function ingress(ctx, req) {
     }
   }
   const effects = ops.length > 0 ? [{ type: "json.patch", ops: ops }] : [];
-  const ruleId = redactAttachments(rules, config.finalCheck, effects);
+  const ruleId = redactAttachments(rules, config.finalCheck, effects, ctx.countPrivacyMatch);
   const findings = rules.filter((rule) => rule.count > 0).map((rule) => ({ rule: rule.id, category: rule.category, count: rule.count, unchanged: rule.unchanged || 0 }));
   if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId, findings };
   return { action: "continue", effects: effects, findings: findings };
@@ -689,9 +827,11 @@ export function egress(ctx, req) {
   if (config.finalCheck === "off") return { action: "continue" };
   const rules = activeRules(config);
   for (const field of collectTexts(req.body)) {
+    const evidence = ctx.countPrivacyMatch ? { countMatch: ctx.countPrivacyMatch, path: field.path, seen: new Set() } : null;
     for (const rule of rules) {
-      if (applyRule(field.text, rule).count > 0) {
-        return { action: "reject", code: "sensitive_content", ruleId: rule.id, findings: [{ rule: rule.id, category: rule.category, count: 1 }] };
+      const matched = applyRule(field.text, rule, evidence);
+      if (matched.count > 0) {
+        return { action: "reject", code: "sensitive_content", ruleId: rule.id, findings: [{ rule: rule.id, category: rule.category, count: matched.count }] };
       }
     }
   }

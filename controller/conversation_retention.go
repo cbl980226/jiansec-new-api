@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -52,6 +54,40 @@ func ListConversationPrivacyHits(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{"items": items, "total": total, "p": query.Page, "page_size": query.PageSize})
+}
+
+func ListConversationRuleStats(c *gin.Context) {
+	now := common.GetTimestamp()
+	// Older clients omit source for custom rule statistics. The overview sends source=all.
+	q := struct {
+		Start    int64  `form:"start_timestamp" binding:"gte=0"`
+		End      int64  `form:"end_timestamp" binding:"gte=0"`
+		Category string `form:"category" binding:"max=72"`
+		Source   string `form:"source" binding:"omitempty,oneof=all builtin custom local_model"`
+		Period   string `form:"period" binding:"omitempty,oneof=all"`
+		Page     int    `form:"p" binding:"min=1,max=1000000"`
+		Size     int    `form:"page_size" binding:"min=1,max=100"`
+	}{Source: "custom", Start: now - 7*86400, End: now, Page: 1, Size: 20}
+	if err := c.ShouldBindQuery(&q); err != nil || (q.Period == "all" && (c.Query("start_timestamp") != "" || c.Query("end_timestamp") != "")) || q.Start > q.End || q.End-q.Start > 8*86400 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid conversation filters"))
+		return
+	}
+	if q.Period == "all" {
+		q.Start, q.End = 0, -1
+	}
+	if q.Source == "" {
+		q.Source = "custom"
+	}
+	var configured map[string]bool
+	if q.Source == "custom" {
+		configured = operation_setting.GetConversationAuditPolicy().EffectiveRuleTypes(nil)
+	}
+	result, err := model.ListConversationRuleStats(c.Request.Context(), q.Source, q.Start, q.End, q.Category, configured, (q.Page-1)*q.Size, q.Size)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load conversation records"))
+		return
+	}
+	common.ApiSuccess(c, result)
 }
 
 func ListConversationModels(c *gin.Context) {
@@ -135,12 +171,50 @@ type dashboardAuditPolicy struct {
 }
 
 func currentDashboardAuditPolicy() dashboardAuditPolicy {
-	policy := operation_setting.GetConversationAuditPolicy()
-	return dashboardAuditPolicy{ConversationAuditPolicy: policy, Groups: policy.AccountGroupModes()}
+	policy := *operation_setting.GetConversationAuditPolicy()
+	if policy.Version == 2 {
+		policy.RuleTypes = policy.EffectiveRuleTypes(nil)
+	}
+	return dashboardAuditPolicy{ConversationAuditPolicy: &policy, Groups: policy.AccountGroupModes()}
 }
 
 func GetConversationAuditPolicy(c *gin.Context) {
 	common.ApiSuccess(c, currentDashboardAuditPolicy())
+}
+
+func PreviewConversationAuditPolicy(c *gin.Context) {
+	var input struct {
+		Policy  *operation_setting.ConversationAuditPolicy `json:"policy"`
+		Text    string                                     `json:"text"`
+		Context requestplugin.AuditPreviewContext          `json:"context"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil || input.Policy == nil || input.Policy.Version != 2 || input.Context.ChannelID < 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid conversation audit policy"))
+		return
+	}
+	if strings.TrimSpace(input.Text) == "" || len(input.Text) > 256<<10 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Enter test text of up to 256 KiB"))
+		return
+	}
+	// The dashboard can echo the legacy group summary alongside the editable exceptions.
+	input.Policy.Groups = nil
+	inheritAuditRegexSource(input.Policy, operation_setting.GetConversationAuditPolicy())
+	encoded, err := common.Marshal(input.Policy)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid conversation audit policy"))
+		return
+	}
+	policy, err := operation_setting.ParseConversationAuditPolicy(string(encoded))
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	preview, err := requestplugin.PreviewConversationAudit(c.Request.Context(), policy, input.Context, input.Text)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusUnprocessableEntity, common.NewMessage("The selected detector could not inspect this test text"))
+		return
+	}
+	common.ApiSuccess(c, preview)
 }
 
 func UpdateConversationAuditPolicy(c *gin.Context) {
@@ -178,8 +252,34 @@ func UpdateConversationAuditSettings(c *gin.Context) {
 	}
 }
 
+// A form that supplies both lists without a source does not select a new
+// one. This also preserves an administrator's choice across older dashboards.
+func inheritAuditRegexSource(policy, current *operation_setting.ConversationAuditPolicy) {
+	if policy.Version != 2 || policy.RegexSource != "" {
+		return
+	}
+	if len(policy.Categories) > 0 && len(policy.Rules) > 0 ||
+		(policy.Detector == "" && slices.Equal(policy.Categories, current.Categories) && slices.Equal(policy.Rules, current.Rules)) {
+		policy.RegexSource = current.RegexSource
+	}
+}
+
 func saveConversationAuditPolicy(c *gin.Context, policy *operation_setting.ConversationAuditPolicy, options map[string]string) bool {
 	current := operation_setting.GetConversationAuditPolicy()
+	inheritAuditRegexSource(policy, current)
+	if policy.Version == 2 && policy.RuleTypes == nil && current.RuleTypes != nil {
+		policy.RuleTypes = policy.EffectiveRuleTypes(current.RuleTypes)
+	}
+	if policy.Version == 2 && policy.Detector == "" {
+		// Earlier dashboards may post the whole form for an action or retention edit.
+		if policy.Allowlist == nil {
+			policy.Allowlist = current.Allowlist
+		}
+	}
+	if policy.Version == 2 && policy.AstrLinkGuard == nil {
+		// Older unified dashboards omit this field when editing other settings.
+		policy.AstrLinkGuard = current.AstrLinkGuard
+	}
 	if policy.Version == 2 && policy.Groups != nil {
 		// Old clients change groups and echo exceptions. Unified clients change
 		// exceptions and may echo groups. Compare both with the current map.
@@ -206,6 +306,10 @@ func saveConversationAuditPolicy(c *gin.Context, policy *operation_setting.Conve
 			merged := *current
 			merged.DefaultMode = policy.DefaultMode
 			merged.Rules = slices.Clone(policy.Rules)
+			if current.RuleTypes != nil {
+				merged.RuleTypes = nil
+				merged.RuleTypes = merged.EffectiveRuleTypes(current.RuleTypes)
+			}
 			for i := range merged.Rules {
 				for _, previous := range current.Rules {
 					if previous.Name == merged.Rules[i].Name {

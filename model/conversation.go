@@ -20,27 +20,29 @@ import (
 )
 
 type ConversationRecord struct {
-	ID                   int64  `json:"id" gorm:"primaryKey"`
-	RequestID            string `json:"request_id" gorm:"size:128;index"`
-	UserID               int    `json:"user_id" gorm:"index:idx_conversation_user_time,priority:1"`
-	Username             string `json:"username" gorm:"size:64"`
-	TokenID              int    `json:"token_id"`
-	TokenName            string `json:"token_name" gorm:"size:255"`
-	CreatedAt            int64  `json:"created_at" gorm:"autoCreateTime;index;index:idx_conversation_user_time,priority:2;index:idx_conversation_session_time,priority:2;index:idx_conversation_privacy_time,priority:2"`
-	Model                string `json:"model" gorm:"size:255"`
-	Tool                 string `json:"tool" gorm:"size:255"`
-	SessionID            string `json:"session_id" gorm:"size:255"`
-	ConversationKey      string `json:"conversation_key" gorm:"size:64;index:idx_conversation_session_time,priority:1"`
-	Protocol             string `json:"protocol" gorm:"size:64"`
-	StatusCode           int    `json:"status_code"`
-	ResponseStatus       string `json:"response_status" gorm:"size:32"`
-	Stream               bool   `json:"stream"`
-	Truncated            bool   `json:"truncated"`
-	CaptureError         string `json:"capture_error" gorm:"size:64"`
-	BodyExpired          bool   `json:"body_expired,omitempty"`
-	PrivacyHitCategories *int64 `json:"-" gorm:"index"`
-	PrivacyHitMode       string `json:"-" gorm:"size:8;index:idx_conversation_privacy_time,priority:1"`
-	PrivacyHitAction     string `json:"-" gorm:"size:8"`
+	ID                   int64     `json:"id" gorm:"primaryKey"`
+	RequestID            string    `json:"request_id" gorm:"size:128;index"`
+	UserID               int       `json:"user_id" gorm:"index:idx_conversation_user_time,priority:1"`
+	Username             string    `json:"username" gorm:"size:64"`
+	TokenID              int       `json:"token_id"`
+	TokenName            string    `json:"token_name" gorm:"size:255"`
+	CreatedAt            int64     `json:"created_at" gorm:"autoCreateTime;index;index:idx_conversation_user_time,priority:2;index:idx_conversation_session_time,priority:2;index:idx_conversation_privacy_time,priority:2"`
+	Model                string    `json:"model" gorm:"size:255"`
+	Tool                 string    `json:"tool" gorm:"size:255"`
+	SessionID            string    `json:"session_id" gorm:"size:255"`
+	ConversationKey      string    `json:"conversation_key" gorm:"size:64;index:idx_conversation_session_time,priority:1"`
+	Protocol             string    `json:"protocol" gorm:"size:64"`
+	StatusCode           int       `json:"status_code"`
+	ResponseStatus       string    `json:"response_status" gorm:"size:32"`
+	Stream               bool      `json:"stream"`
+	Truncated            bool      `json:"truncated"`
+	CaptureError         string    `json:"capture_error" gorm:"size:64"`
+	BodyExpired          bool      `json:"body_expired,omitempty"`
+	PrivacyHitCategories *int64    `json:"-" gorm:"index"`
+	HitStatsVersion      int       `json:"-" gorm:"index"`
+	CustomRuleHits       *LongText `json:"-"`
+	PrivacyHitMode       string    `json:"-" gorm:"size:8;index:idx_conversation_privacy_time,priority:1"`
+	PrivacyHitAction     string    `json:"-" gorm:"size:8"`
 }
 
 type ConversationSummary struct {
@@ -91,10 +93,13 @@ func migrateConversationRetention(db *gorm.DB) error {
 	}); err != nil {
 		return err
 	}
-	if err := db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}); err != nil {
+	if err := db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}, &ConversationHit{}); err != nil {
 		return err
 	}
-	return backfillConversationPrivacyHits(db)
+	if err := backfillConversationPrivacyHits(db); err != nil {
+		return err
+	}
+	return backfillConversationHitStats(db)
 }
 
 func ListConversationRecords(ctx context.Context, filter ConversationFilter, offset, limit int) ([]ConversationSummary, int64, error) {
@@ -553,6 +558,9 @@ func (p ConversationCleanup) DeleteBatch(ctx context.Context, batchSize int) (in
 		if len(ids) == 0 {
 			return nil
 		}
+		if err := tx.Where("record_id IN ?", ids).Delete(&ConversationHit{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("record_id IN ?", ids).Delete(&ConversationBody{}).Error; err != nil {
 			return err
 		}
@@ -575,6 +583,8 @@ func CreateConversationRecord(record *ConversationRecord, content types.Conversa
 		content.Output = []types.ConversationPart{}
 	}
 	record.setPrivacyHit(content.Audit)
+	record.HitStatsVersion = conversationHitIndexVersion
+	record.CustomRuleHits = nil
 	encoded, err := common.Marshal(content)
 	if err != nil {
 		return err
@@ -599,6 +609,12 @@ func CreateConversationRecord(record *ConversationRecord, content types.Conversa
 	return DB.Session(&gorm.Session{Logger: DB.Logger.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(record).Error; err != nil {
 			return err
+		}
+		counts, _ := conversationHitCounts(content)
+		for source, hits := range counts {
+			if err := writeConversationHits(tx, record, source, hits); err != nil {
+				return err
+			}
 		}
 		return tx.Create(&ConversationBody{RecordID: record.ID, Content: LongText(encoded)}).Error
 	})

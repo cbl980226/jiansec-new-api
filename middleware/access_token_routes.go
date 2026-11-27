@@ -44,11 +44,13 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// Conversation bodies and retention controls require an administrator's
 	// dashboard session; no existing PAT scope grants access to this content.
 	"GET /api/conversation-retention/records":                    accessTokenSessionRule,
+	"GET /api/conversation-retention/rule-type-stats":            accessTokenSessionRule,
 	"GET /api/conversation-retention/privacy-hits":               accessTokenSessionRule,
 	"GET /api/conversation-retention/audit-settings":             accessTokenSessionRule,
 	"PUT /api/conversation-retention/audit-settings":             accessTokenSessionRule,
 	"GET /api/conversation-retention/audit-policy":               accessTokenSessionRule,
 	"PUT /api/conversation-retention/audit-policy":               accessTokenSessionRule,
+	"POST /api/conversation-retention/audit-policy/preview":      accessTokenSessionRule,
 	"GET /api/conversation-retention/models":                     accessTokenSessionRule,
 	"GET /api/conversation-retention/records/:id":                accessTokenSessionRule,
 	"GET /api/conversation-retention/sessions/:key/records":      accessTokenSessionRule,

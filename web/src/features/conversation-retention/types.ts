@@ -85,6 +85,7 @@ export interface ConversationDetail extends ConversationRecord {
 export type AuditMode = 'off' | 'audit' | 'replace' | 'block'
 
 export interface AuditFinding {
+  source?: 'astrlink_guard' | 'builtin' | 'custom'
   category: string
   rule: string
   path: string
@@ -123,19 +124,63 @@ export interface ScopeException {
   mode: AuditMode
 }
 
+export type AuditDetector = 'regex' | 'local_model'
+export type AuditRegexSource = 'builtin' | 'custom'
+
+export interface AuditAllowlistEntry {
+  type: 'exact' | 'domain_suffix' | 'ip_cidr'
+  value: string
+}
+
 export interface AuditPolicy {
+  detector?: AuditDetector
+  regex_source?: AuditRegexSource
+  rule_types?: Record<string, boolean>
+  allowlist?: AuditAllowlistEntry[]
+  astrlink_guard?: { enabled: boolean; categories: string[] }
   version: 1 | 2
   default_mode: AuditMode
   categories: string[]
   rules: {
     name: string
     pattern: string
-    category: 'custom' | 'api_key'
+    category: string
     replacement?: string
   }[]
   replacement: string
   final_check: 'reject' | 'off'
   exceptions: ScopeException[]
+}
+
+export type HitSource = 'builtin' | 'custom' | 'local_model'
+export type HitSourceFilter = HitSource | 'all'
+export interface HitRequest {
+  record_id: number
+  request_id: string
+  created_at: number
+  username: string
+  group: string
+  model: string
+  title: string
+  action: PrivacyHitAction
+  body_expired: boolean
+  hit_count: number
+  sources: HitSource[]
+  rules: string[]
+}
+
+export interface RuleTypeStat {
+  category: string
+  request_count: number
+  hit_count: number
+  rule_count: number
+}
+export interface RuleTypeStats {
+  request_count: number
+  types: RuleTypeStat[]
+  rules: { name: string; request_count: number; hit_count: number }[]
+  requests: HitRequest[]
+  total: number
 }
 
 export interface ConversationFilters {

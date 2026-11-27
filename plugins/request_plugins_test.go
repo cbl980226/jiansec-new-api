@@ -1,6 +1,7 @@
 package plugins_test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/astrlinkguard"
 	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
@@ -194,6 +196,89 @@ func TestConversationInputHighlightRanges(t *testing.T) {
 		assert.Equal(t, audit.Findings, attempt.Findings)
 		assert.Nil(t, attempt.InputRanges)
 	})
+}
+
+func TestConversationGuardMatchesOriginalMessage(t *testing.T) {
+	const body = `{"messages":[{"role":"assistant","content":"张伟"},{"role":"user","content":"🚀张伟来访"},{"role":"tool","content":"工具返回"}]}`
+	const path = "/messages/1/content"
+	audit := &types.ConversationAudit{Mode: "replace"}
+	guard := conversationprivacy.Guard{Format: "openai", Categories: []string{"private_person"}, Detect: func(_ context.Context, texts []string) ([]astrlinkguard.Span, error) {
+		require.Equal(t, []string{"🚀张伟来访", "工具返回"}, texts)
+		return []astrlinkguard.Span{{TextID: 0, Label: "private_person", Start: 4, End: 10, Score: .95}}, nil
+	}}
+	patched, err := conversationprivacy.InspectWithGuard(t.Context(), []byte(body),
+		[]map[string]string{{"id": "visitor", "category": "custom", "pattern": "张伟来", "replacement": "[访客]"}},
+		audit, false, map[string]int{path: 6}, &conversationprivacy.Options{Replacement: "[MASK]"}, guard)
+	require.NoError(t, err)
+	assert.Equal(t, "🚀[MASK]来访", gjson.GetBytes(patched, "messages.1.content").String())
+	assert.Equal(t, "张伟", gjson.GetBytes(patched, "messages.0.content").String())
+	assert.ElementsMatch(t, []types.ConversationRange{
+		{Start: 2, End: 4, Category: "private_person", Rule: "astrlink-guard:private_person"},
+	}, audit.InputRanges[path].Ranges)
+}
+
+func TestConversationGuardFinalCheckOnlyTrustsDefaultMarker(t *testing.T) {
+	for _, tc := range []struct {
+		marker, content string
+		firstEnd        int
+		want            int
+	}{
+		{"[REDACTED]", "REDACTED", 9, 1},
+		{"[张伟]", "张伟", 7, 2},
+	} {
+		t.Run(tc.marker, func(t *testing.T) {
+			body, err := common.Marshal(map[string]any{"messages": []map[string]string{{"role": "user", "content": tc.marker + tc.content}}})
+			require.NoError(t, err)
+			audit := &types.ConversationAudit{Mode: "audit"}
+			guard := conversationprivacy.Guard{Format: "openai", Categories: []string{"private_person"}, Detect: func(_ context.Context, _ []string) ([]astrlinkguard.Span, error) {
+				return []astrlinkguard.Span{
+					{TextID: 0, Label: "private_person", Start: 1, End: tc.firstEnd, Score: .95},
+					{TextID: 0, Label: "private_person", Start: len(tc.marker), End: len(tc.marker) + len(tc.content), Score: .95},
+				}, nil
+			}}
+			_, err = conversationprivacy.InspectWithGuard(t.Context(), body, nil, audit, true, nil, &conversationprivacy.Options{Replacement: tc.marker}, guard)
+			require.NoError(t, err)
+			require.Len(t, audit.Findings, 1)
+			assert.Equal(t, tc.want, audit.Findings[0].Count)
+		})
+	}
+}
+
+func TestConversationGuardUsesOnlyModelSpansInShellOutput(t *testing.T) {
+	body := []byte(`{"input":[{"type":"shell_call_output","output":[{"stdout":"Contact Ada / Case-7"}]}]}`)
+	guard := conversationprivacy.Guard{Format: "openai_responses", Categories: []string{"private_person"}, Detect: func(_ context.Context, _ []string) ([]astrlinkguard.Span, error) {
+		return []astrlinkguard.Span{{TextID: 0, Label: "private_person", Start: 8, End: 11, Score: .99}}, nil
+	}}
+	rules := []map[string]string{{"id": "staff", "category": "custom", "pattern": "Ada", "replacement": "[STAFF]"}, {"id": "case", "category": "custom", "pattern": "Case-7"}}
+	audit := &types.ConversationAudit{Mode: "replace"}
+	patched, err := conversationprivacy.InspectWithGuard(t.Context(), body, rules, audit, false, nil, &conversationprivacy.Options{Replacement: "[MASK]"}, guard)
+	require.NoError(t, err)
+	assert.Equal(t, "Contact [MASK] / Case-7", gjson.GetBytes(patched, "input.0.output.0.stdout").String())
+}
+
+func TestConversationGuardSelectsResponsesToolText(t *testing.T) {
+	const body = `{"instructions":"exclude", "input":[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"user input"},{"type":"input_file","file_data":"exclude"}]},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"exclude"}]},
+		{"type":"custom_tool_call","input":"exclude"},
+		{"type":"custom_tool_call_output","output":[{"type":"output_text","text":"custom result"},{"type":"input_image","image_url":"exclude"}]},
+		{"type":"mcp_call","arguments":"exclude","output":"MCP result"},
+		{"type":"shell_call_output","output":[{"stdout":"shell result","stderr":""}]}
+	]}`
+	audit := &types.ConversationAudit{Mode: "replace"}
+	guard := conversationprivacy.Guard{Format: "openai_responses", Categories: []string{"common_secret"}, Detect: func(_ context.Context, texts []string) ([]astrlinkguard.Span, error) {
+		require.Equal(t, []string{"user input", "custom result", "MCP result", "shell result"}, texts)
+		return []astrlinkguard.Span{
+			{TextID: 0, Label: "private_person", Start: 0, End: 4, Score: .99},
+			{TextID: 2, Label: "common_secret", Start: 0, End: 10, Score: .99},
+		}, nil
+	}}
+	patched, err := conversationprivacy.InspectWithGuard(t.Context(), []byte(body), []map[string]string{}, audit, false, nil, &conversationprivacy.Options{Replacement: "[MASK]"}, guard)
+	require.NoError(t, err)
+	assert.Equal(t, "[MASK]", gjson.GetBytes(patched, "input.4.output").String())
+	assert.Equal(t, "user input", gjson.GetBytes(patched, "input.0.content.0.text").String())
+	require.Len(t, audit.Findings, 1)
+	assert.Equal(t, types.ConversationAuditFinding{Category: "common_secret", Rule: "astrlink-guard:common_secret", Source: "astrlink_guard", Role: "tool", Path: "/input/4/output", Count: 1, Action: "replaced"}, audit.Findings[0])
 }
 
 func TestConversationPrivacyRules(t *testing.T) {

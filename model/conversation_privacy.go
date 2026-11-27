@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/types"
@@ -10,12 +11,17 @@ import (
 )
 
 // Bit positions are persisted. Append new categories without moving existing ones.
-var privacyHitCategories = [...]string{"email", "phone", "id_card", "bank_card", "api_key", "ip", "password", "custom"}
+var privacyHitCategories = [...]string{"email", "phone", "id_card", "bank_card", "api_key", "ip", "password", "custom", "private_person", "private_address", "private_date", "account", "url", "common_secret"}
 
-// Reserve a separate bit for evidence with an omitted or unrecognized category.
+// Named enterprise types share one filter bit; their display names come from
+// the audit envelope. Keep that bit separate from unknown or omitted evidence.
+const namedCustomPrivacyHit int64 = 1 << 61
 const unclassifiedPrivacyHit int64 = 1 << 62
 
 func privacyCategoryBit(category string) int64 {
+	if strings.HasPrefix(category, "custom:") {
+		return namedCustomPrivacyHit
+	}
 	if category == "ipv4" || category == "ipv6" {
 		category = "ip"
 	}
@@ -99,7 +105,7 @@ func backfillConversationPrivacyHits(db *gorm.DB) error {
 				}
 				var index ConversationRecord
 				index.setPrivacyHit(metadata.Audit)
-				if index.PrivacyHitMode == "" {
+				if *index.PrivacyHitCategories == 0 {
 					continue
 				}
 				if err := tx.Model(&ConversationRecord{}).Where("id = ? AND privacy_hit_categories IS NULL", body.RecordID).
@@ -120,7 +126,7 @@ type ConversationPrivacyFilter struct {
 	StartTimestamp int64  `form:"start_timestamp" binding:"gte=0"`
 	EndTimestamp   int64  `form:"end_timestamp" binding:"gte=0"`
 	Mode           string `form:"mode" binding:"omitempty,oneof=off audit block replace"`
-	Category       string `form:"category" binding:"omitempty,oneof=email phone id_card bank_card api_key ip password custom"`
+	Category       string `form:"category" binding:"omitempty,oneof=email phone id_card bank_card api_key ip password custom private_person private_address private_date account url common_secret"`
 }
 
 type ConversationPrivacyHit struct {
@@ -146,7 +152,11 @@ func ListConversationPrivacyHits(ctx context.Context, filter ConversationPrivacy
 		query = query.Where("created_at <= ?", filter.EndTimestamp)
 	}
 	if filter.Category != "" {
-		query = query.Where("(privacy_hit_categories & ?) <> 0", privacyCategoryBit(filter.Category))
+		mask := privacyCategoryBit(filter.Category)
+		if filter.Category == "custom" {
+			mask |= namedCustomPrivacyHit
+		}
+		query = query.Where("(privacy_hit_categories & ?) <> 0", mask)
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
@@ -196,10 +206,36 @@ func ListConversationPrivacyHits(ctx context.Context, filter ConversationPrivacy
 			return nil, 0, err
 		}
 		if content.Audit != nil {
-			hits[byID[id]].Rules = content.Audit.RuleNames()
+			hit := &hits[byID[id]]
+			hit.Rules = content.Audit.RuleNames()
+			hit.Categories = append(hit.Categories, namedPrivacyCategories(content.Audit)...)
 		}
 	}
 	return hits, total, rows.Err()
+}
+
+func namedPrivacyCategories(audit *types.ConversationAudit) []string {
+	var names []string
+	add := func(category string) {
+		if strings.HasPrefix(category, "custom:") && !slices.Contains(names, category) {
+			names = append(names, category)
+		}
+	}
+	for _, category := range audit.MatchedCategories {
+		add(category)
+	}
+	for _, finding := range audit.Findings {
+		add(finding.Category)
+	}
+	for _, attempt := range audit.Attempts {
+		for _, category := range attempt.MatchedCategories {
+			add(category)
+		}
+		for _, finding := range attempt.Findings {
+			add(finding.Category)
+		}
+	}
+	return names
 }
 
 type ConversationPrivacyHitLocation struct {

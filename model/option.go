@@ -238,14 +238,24 @@ func SyncOptions(frequency int) {
 }
 
 func parseConversationAuditPolicy(value string) (*operation_setting.ConversationAuditPolicy, error) {
-	policy, err := operation_setting.ParseConversationAuditPolicy(value)
+	policy, err := operation_setting.ParseStoredConversationAuditPolicy(value)
 	if err != nil {
 		return nil, err
 	}
+	return normalizeConversationAuditPolicy(policy)
+}
+
+func normalizeConversationAuditPolicy(policy *operation_setting.ConversationAuditPolicy) (*operation_setting.ConversationAuditPolicy, error) {
 	if policy.Version == 1 && len(policy.Profiles) == 0 {
-		// The previous audit policy already used the seven built-ins and one
-		// action per account group. Its exceptions are prepared by the parser.
+		// These settings already used the unified attachment and outbound checks.
+		// A missing source keeps their built-in and enterprise rules active together.
 		policy.Version = 2
+		policy.Detector = "regex"
+		if len(policy.Rules) == 0 {
+			policy.RegexSource = "builtin"
+		} else {
+			policy.RegexSource = ""
+		}
 		policy.Groups = nil
 		policy.ChannelProfileOrder = nil
 	}
@@ -312,7 +322,11 @@ func validateOptionValue(key string, value string) error {
 		return operation_setting.ValidateConversationRetentionDays(value)
 	}
 	if key == operation_setting.ConversationAuditPolicyOption {
-		_, err := parseConversationAuditPolicy(value)
+		policy, err := operation_setting.ParseConversationAuditPolicy(value)
+		if err != nil {
+			return err
+		}
+		_, err = normalizeConversationAuditPolicy(policy)
 		return err
 	}
 	if key == "MaxTokenAutoGroups" {

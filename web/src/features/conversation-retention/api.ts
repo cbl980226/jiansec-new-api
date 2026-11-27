@@ -28,6 +28,7 @@ import {
   requireServerSuccess,
 } from '@/lib/server-error-message'
 
+import type { AuditPreviewRequest, AuditPreviewResult } from './audit-preview'
 import type {
   AuditSettings,
   ConversationCleanupScope,
@@ -35,6 +36,8 @@ import type {
   ConversationFilters,
   ConversationPage,
   PrivacyHit,
+  HitSourceFilter,
+  RuleTypeStats,
 } from './types'
 
 const base = '/api/conversation-retention'
@@ -55,6 +58,15 @@ export const getRecord = (id: number) =>
   read<ConversationDetail>(`/records/${id}`)
 export const getPrivacyHits = (filters: ConversationFilters) =>
   read<ConversationPage<PrivacyHit>>('/privacy-hits', filters)
+export const getRuleTypeStats = (params: {
+  source: HitSourceFilter
+  period?: 'all'
+  start_timestamp?: number
+  end_timestamp?: number
+  category?: string
+  p: number
+  page_size: number
+}) => read<RuleTypeStats>('/rule-type-stats', params)
 export const getSessionPrivacyHits = (key: string) =>
   read<{ record_id: number; ordinal: number }[]>(
     `/sessions/${encodeURIComponent(key)}/privacy-hits`
@@ -97,4 +109,16 @@ export async function startCleanup(
   )
   if (!response.data?.task_id) throw createServerError(response)
   return response.data.task_id
+}
+
+export async function previewAuditPolicy(
+  draft: AuditPreviewRequest
+): Promise<AuditPreviewResult> {
+  const response = await api.post<ApiResponse<AuditPreviewResult>>(
+    `${base}/audit-policy/preview`,
+    draft
+  )
+  const body = requireServerSuccess(response.data)
+  if (!body.data) throw createServerError(body)
+  return body.data
 }

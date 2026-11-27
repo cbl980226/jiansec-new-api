@@ -16,42 +16,153 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { ChevronRight } from 'lucide-react'
 import { useFormContext } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
-import { Accordion } from '@/components/ui/accordion'
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
-import { SettingsAccordion } from '@/features/system-settings/components/settings-accordion'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
-import { builtInTypes } from '../audit-policy'
+import {
+  auditPolicyDraft,
+  astrLinkGuardTypes,
+  builtInTypes,
+} from '../audit-policy'
 import type { AuditSettings } from '../types'
+import { AuditAllowlist } from './audit-allowlist'
+import { AuditDetectionContent } from './audit-detection-content'
+import { AuditDetectionMethod } from './audit-detection-method'
+import { AuditDryRun } from './audit-dry-run'
 import { AuditModeField } from './audit-mode-field'
-import { AuditRuleFields } from './audit-rule-fields'
+import { AuditReplacementSettings } from './audit-replacement-settings'
 import { HandlingExample } from './handling-example'
 import { ScopeExceptions } from './scope-exceptions'
 
+export type AuditPrivacyPage =
+  | 'overview'
+  | 'method'
+  | 'rules'
+  | 'replacement'
+  | 'exceptions'
+  | 'example'
+  | 'allowlist'
+  | 'trial'
+
 export function PrivacyFilterSettings(props: {
-  sections: string[]
-  onSectionsChange: (sections: string[]) => void
+  page: AuditPrivacyPage
+  onNavigate: (page: AuditPrivacyPage) => void
+  onStats: () => void
+  onEditRule: (index: number) => void
 }) {
   const { t, i18n } = useTranslation()
   const form = useFormContext<AuditSettings>()
   const policy = form.watch('policy')
-  const allBuiltins = Object.keys(builtInTypes)
-  const allSelected = policy.categories.length === allBuiltins.length
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const replacementApplies =
-    policy.default_mode === 'replace' ||
-    policy.exceptions.some((item) => item.mode === 'replace') ||
-    !policy.replacement
+  const model = policy.detector === 'local_model'
+  const custom = !model && policy.regex_source === 'custom'
+  const combined = !model && !policy.regex_source
   const legacy = policy.version === 1
+
+  switch (props.page) {
+    case 'method':
+      return (
+        <AuditDetectionMethod onOpenRules={() => props.onNavigate('rules')} />
+      )
+    case 'rules':
+      return (
+        <AuditDetectionContent
+          onChangeDetector={() => props.onNavigate('method')}
+          onOpenAllowlist={() => props.onNavigate('allowlist')}
+          onTrial={() => props.onNavigate('trial')}
+          onStats={props.onStats}
+          onEditRule={props.onEditRule}
+        />
+      )
+    case 'replacement':
+      return <AuditReplacementSettings />
+    case 'exceptions':
+      return (
+        <section className='space-y-4'>
+          <h3 className='text-base font-medium'>{t('Scope exceptions')}</h3>
+          <ScopeExceptions />
+        </section>
+      )
+    case 'example':
+      return (
+        <section className='space-y-4'>
+          <h3 className='text-base font-medium'>
+            {t('View handling example')}
+          </h3>
+          <HandlingExample policy={policy} />
+        </section>
+      )
+    case 'allowlist':
+      return <AuditAllowlist />
+    case 'trial':
+      return <AuditDryRun onChangeDetector={() => props.onNavigate('method')} />
+  }
+
+  let method = t('Regular expressions · Built-in rules')
+  if (combined) method = t('Built-in and custom rules')
+  if (custom) method = t('Regular expressions · Custom rules')
+  if (model) method = t('Local model')
+  const rules = custom
+    ? t('{{number}} enterprise rules', {
+        number: formatNumber(policy.rules.length, locale),
+      })
+    : t('{{selected}} of {{total}} selected', {
+        selected: formatNumber(
+          model
+            ? (policy.astrlink_guard?.categories.length ?? 0)
+            : policy.categories.length,
+          locale
+        ),
+        total: formatNumber(
+          Object.keys(model ? astrLinkGuardTypes : builtInTypes).length,
+          locale
+        ),
+      })
+  const pages: { key: AuditPrivacyPage; title: string; summary: string }[] = [
+    { key: 'method', title: t('Detection method'), summary: method },
+    {
+      key: 'rules',
+      title: t('Detection rules'),
+      summary: combined ? method : rules,
+    },
+    {
+      key: 'replacement',
+      title: t('Replacement settings'),
+      summary: `${policy.replacement} · ${policy.final_check === 'reject' ? t('Block if replacement fails') : t('Allow if replacement fails')}`,
+    },
+    {
+      key: 'exceptions',
+      title: t('Scope exceptions'),
+      summary: policy.exceptions.length
+        ? t('{{number}} configured', {
+            number: formatNumber(policy.exceptions.length, locale),
+          })
+        : t('Using default settings'),
+    },
+    {
+      key: 'example',
+      title: t('View handling example'),
+      summary: t('Compare handling settings using a phone number.'),
+    },
+    {
+      key: 'allowlist',
+      title: t('Redaction allowlist'),
+      summary: t(
+        'Keep specific email addresses, domains or IP ranges unchanged.'
+      ),
+    },
+    {
+      key: 'trial',
+      title: t('Dry run'),
+      summary: t('Preview how these settings handle a sample text.'),
+    },
+  ]
   return (
     <>
       {legacy && (
@@ -76,15 +187,18 @@ export function PrivacyFilterSettings(props: {
                 final_check,
                 exceptions,
               } = policy
-              form.setValue('policy', {
-                version: 2,
-                default_mode,
-                categories,
-                rules,
-                replacement,
-                final_check,
-                exceptions,
-              })
+              form.setValue(
+                'policy',
+                auditPolicyDraft({
+                  version: 2,
+                  default_mode,
+                  categories,
+                  rules,
+                  replacement,
+                  final_check,
+                  exceptions,
+                })
+              )
             }}
           >
             {t('Switch to unified rules')}
@@ -92,9 +206,9 @@ export function PrivacyFilterSettings(props: {
         </Alert>
       )}
       <fieldset disabled={legacy} className='min-w-0'>
-        <div className='flex flex-wrap items-start justify-between gap-x-3 gap-y-2 pb-4'>
+        <div className='mb-4 flex flex-wrap items-start justify-between gap-3'>
           <div className='min-w-44 flex-1'>
-            <h3 className='text-sm font-medium'>
+            <h3 className='text-base font-medium'>
               {t('Sensitive data handling')}
             </h3>
             <p className='text-muted-foreground mt-1 text-xs leading-relaxed'>
@@ -122,128 +236,31 @@ export function PrivacyFilterSettings(props: {
             onChange={(mode) => form.setValue('policy.default_mode', mode)}
           />
         </div>
-        <Accordion
-          multiple
-          value={props.sections}
-          onValueChange={(sections) => props.onSectionsChange(sections)}
-        >
-          <SettingsAccordion
-            value='rules'
-            title={t('Detection rules')}
-            summary={t('{{builtins}} built-in · {{rules}} enterprise', {
-              builtins: formatNumber(policy.categories.length, locale),
-              rules: formatNumber(policy.rules.length, locale),
-            })}
-            keepMounted
-          >
-            <section className='space-y-3'>
-              <div className='flex flex-wrap items-center justify-between gap-2'>
-                <h4 className='font-medium'>{t('Built-in types')}</h4>
-                <Button
-                  type='button'
-                  size='sm'
-                  variant='outline'
-                  onClick={() =>
-                    form.setValue(
-                      'policy.categories',
-                      allSelected ? [] : allBuiltins
-                    )
-                  }
-                >
-                  {allSelected ? t('Clear all') : t('Select all')}
-                </Button>
-              </div>
-              <div className='grid grid-cols-2 gap-2 sm:grid-cols-3'>
-                {Object.entries(builtInTypes).map(([key, label]) => (
-                  <Label key={key} className='min-w-0 gap-2 py-1.5'>
-                    <Checkbox
-                      checked={policy.categories.includes(key)}
-                      onCheckedChange={(checked) =>
-                        form.setValue(
-                          'policy.categories',
-                          checked
-                            ? [...policy.categories, key]
-                            : policy.categories.filter((c) => c !== key)
-                        )
-                      }
-                    />
-                    {t(label)}
-                  </Label>
-                ))}
-              </div>
-              {!policy.categories.length && !policy.rules.length && (
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Enable a built-in type or add an enterprise rule to detect sensitive data.'
-                  )}
-                </p>
-              )}
-              <AuditRuleFields />
-            </section>
-          </SettingsAccordion>
-          {replacementApplies && (
-            <SettingsAccordion
-              value='replacement'
-              title={t('Replacement settings')}
-              summary={`${policy.replacement} · ${policy.final_check === 'reject' ? t('Block if replacement fails') : t('Allow if replacement fails')}`}
-              keepMounted
+        <div className='divide-y'>
+          {pages.map((item) => (
+            <Button
+              type='button'
+              key={item.key}
+              data-audit-page={item.key}
+              variant='ghost'
+              className='h-auto min-h-12 w-full justify-start gap-3 rounded-none px-3 py-2.5 text-start whitespace-normal'
+              onClick={() =>
+                props.onNavigate(
+                  item.key === 'rules' && combined ? 'method' : item.key
+                )
+              }
             >
-              <div className='grid gap-3'>
-                <Label className='grid gap-1.5'>
-                  {t('Default replacement text')}
-                  <Input
-                    maxLength={64}
-                    {...form.register('policy.replacement', {
-                      validate: (value) => !!value.length || t('Required'),
-                    })}
-                    aria-invalid={!!form.formState.errors.policy?.replacement}
-                  />
-                </Label>
-                {form.formState.errors.policy?.replacement && (
-                  <p className='text-destructive text-xs'>
-                    {form.formState.errors.policy.replacement.message}
-                  </p>
-                )}
-                <Label className='grid gap-1.5'>
-                  {t('When sensitive data remains')}
-                  <NativeSelect {...form.register('policy.final_check')}>
-                    <NativeSelectOption value='reject'>
-                      {t('Block before sending')}
-                    </NativeSelectOption>
-                    <NativeSelectOption value='off'>
-                      {t('Allow sending')}
-                    </NativeSelectOption>
-                  </NativeSelect>
-                </Label>
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Applies when the outgoing request still contains sensitive data, including content that cannot be rewritten.'
-                  )}
-                </p>
-              </div>
-            </SettingsAccordion>
-          )}
-          <SettingsAccordion
-            value='exceptions'
-            title={t('Scope exceptions')}
-            summary={
-              policy.exceptions.length
-                ? t('{{number}} configured', {
-                    number: formatNumber(policy.exceptions.length, locale),
-                  })
-                : t('Using default settings')
-            }
-          >
-            <ScopeExceptions />
-          </SettingsAccordion>
-          <SettingsAccordion
-            value='example'
-            title={t('View handling example')}
-            summary={t('Built-in phone number example')}
-          >
-            <HandlingExample policy={policy} />
-          </SettingsAccordion>
-        </Accordion>
+              <span className='shrink-0 font-medium'>{item.title}</span>
+              <span className='text-muted-foreground ms-auto min-w-0 text-end text-xs break-words'>
+                {item.summary}
+              </span>
+              <ChevronRight
+                aria-hidden='true'
+                className='text-muted-foreground size-4 shrink-0 rtl:rotate-180'
+              />
+            </Button>
+          ))}
+        </div>
       </fieldset>
     </>
   )

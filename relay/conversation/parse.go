@@ -82,12 +82,12 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 	if content == nil {
 		content = m["parts"]
 	}
-	// Only original Chat inputs use a JSON pointer as their key. Other
-	// protocols and streaming outputs keep their existing accumulation keys.
-	chatInput := strings.HasPrefix(key, "/messages/")
+	// Retained input text uses its original field path. Other parts keep their
+	// accumulation keys, including transcripts derived from media.
+	sourceContent := strings.HasPrefix(key, "/") && m["content"] != nil
 	if s, ok := content.(string); ok {
 		contentKey := key + ":0"
-		if chatInput {
+		if sourceContent {
 			contentKey = key + "/content"
 		}
 		d.text(role, kind, contentKey, s, name, callID, priority, appendText)
@@ -122,7 +122,7 @@ func (d *direction) message(v any, key string, output bool, appendText bool) {
 				text := str(part["text"])
 				if text == "" {
 					text = str(part["refusal"])
-				} else if chatInput {
+				} else if sourceContent {
 					partKey = fmt.Sprintf("%s/content/%d/text", key, i)
 				}
 				d.text(role, kind, partKey, text, name, callID, priority, appendText)
@@ -230,14 +230,22 @@ func (r *Capture) input(body map[string]any) {
 		r.in.message(map[string]any{"role": "system", "parts": object(v)["parts"]}, "", false, false)
 	}
 	for _, key := range []string{"messages", "input", "contents"} {
+		responsesInput := key == "input" && r.record.Protocol == "openai_responses"
 		if s, ok := body[key].(string); ok {
+			sourcePath := ""
+			if responsesInput {
+				sourcePath = "/input"
+			}
 			r.in.newUserMessage()
-			r.in.text("user", "text", "", s, "", "", 0, false)
+			r.in.text("user", "text", sourcePath, s, "", "", 0, false)
 		}
 		for i, m := range array(body[key]) {
 			messageKey := ""
-			if key == "messages" && r.record.Protocol == "openai" {
+			switch {
+			case key == "messages" && r.record.Protocol == "openai":
 				messageKey = fmt.Sprintf("/messages/%d", i)
+			case str(object(m)["role"]) == "user" && (responsesInput || key == "messages" && r.record.Protocol == "claude"):
+				messageKey = fmt.Sprintf("/%s/%d", key, i)
 			}
 			r.in.message(m, messageKey, false, false)
 		}

@@ -83,6 +83,7 @@ type Plan struct {
 	realtimeInspection *conversationInspection
 	privacyChannels    map[int][]string
 	privacyAudit       *audittypes.ConversationAudit
+	profileCounter     *conversationprivacy.RuleTypeCounter
 	privacyProtocol    string
 	instances          []request_plugin_setting.Instance
 	// plugins maps a plugin key to its loaded plugin, nil when it is missing,
@@ -122,7 +123,7 @@ func planForPolicy(policy *operation_setting.ConversationAuditPolicy) *Plan {
 	ordinary := request_plugin_setting.GetInstances()
 	plan := newPlanOf(ordinary)
 	if policy.Version >= 2 {
-		if len(policy.Categories) == 0 && len(policy.Rules) == 0 || policy.DefaultMode == "off" && len(policy.Exceptions) == 0 {
+		if !policy.HasDetectors() || policy.DefaultMode == "off" && len(policy.Exceptions) == 0 {
 			return plan
 		}
 		if plan == nil {
@@ -372,7 +373,8 @@ func (call Call) channelType() int {
 
 // Call is one stage run.
 type Call struct {
-	Stage string
+	privacyCounter *conversationprivacy.RuleTypeCounter
+	Stage          string
 	// Late runs the ingress hooks of an attempt's instances that were not in
 	// scope at the request's ingress, a channel's or a group settled at
 	// channel selection, on the attempt's upstream body.
@@ -574,7 +576,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		hookCtx = jsplugin.WithFetcher(ctx, service.RequestPluginFetcher(plugin, instance.Config))
 	}
 	attachments := newCallMedia(&p.media, view, media, call.form)
-	result, err := plugin.CallTransform(hookCtx, jsplugin.TransformContext{
+	transformContext := jsplugin.TransformContext{
 		Stage:         call.Stage,
 		Format:        call.Format,
 		Path:          call.Path,
@@ -589,7 +591,12 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		// Saving the instance validated its config and applied the defaults.
 		Config: instance.Config,
 		Media:  attachments,
-	}, request)
+	}
+	var commitProfileMasks func()
+	if instance.Plugin == privacyProcessor && call.privacyCounter != nil {
+		transformContext.CountPrivacyMatch, commitProfileMasks = call.privacyCounter.ProfileMatchObserver(call.Stage == StageIngress && !call.Late)
+	}
+	result, err := plugin.CallTransform(hookCtx, transformContext, request)
 	if err != nil {
 		class := jsplugin.TransformErrorFailed
 		var transformErr *jsplugin.TransformError
@@ -712,6 +719,9 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		if err = relaycommon.SameBillingFields(body, next.body); err != nil {
 			return change{}, errorGuard, err
 		}
+	}
+	if commitProfileMasks != nil {
+		commitProfileMasks()
 	}
 	next.record.Changes, next.record.MoreChanges = describeChanges(effects, body, next.body)
 	next.record.Headers = describeHeaders(next.headers)

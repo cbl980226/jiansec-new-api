@@ -1,5 +1,20 @@
 package types
 
+// AstrLinkGuardAuditCategory maps a worker label to the category stored in audit evidence.
+// An empty result denotes a label outside the supported model vocabulary.
+func AstrLinkGuardAuditCategory(label string) string {
+	switch label {
+	case "ip_address":
+		return "ip"
+	case "payment_card":
+		return "bank_card"
+	case "private_person", "private_address", "private_date", "account", "url", "common_secret", "phone", "email":
+		return label
+	default:
+		return ""
+	}
+}
+
 // ConversationPart is a retained, read-only fragment of a model interaction.
 type ConversationPart struct {
 	Role      string `json:"role"`
@@ -40,7 +55,19 @@ type ConversationAuditException struct {
 	Mode  string `json:"mode"`
 }
 
+// ConversationRuleTypeHits contains the exact count for one category in one request.
+// Count counts distinct spans across every matching rule within this type.
+type ConversationRuleTypeHits struct {
+	Count int            `json:"count"`
+	Rules map[string]int `json:"rules"`
+}
+
+// ConversationHitCounts indexes per-request categories by the detector that matched them.
+type ConversationHitCounts map[string]map[string]*ConversationRuleTypeHits
+
 type ConversationAudit struct {
+	HitSource         string                       `json:"hit_source,omitempty"`
+	HitsBySource      ConversationHitCounts        `json:"-"`
 	PolicyVersion     int                          `json:"policy_version,omitempty"`
 	MatchedExceptions []ConversationAuditException `json:"matched_exceptions,omitempty"`
 	Protocol          string                       `json:"protocol,omitempty"`
@@ -92,6 +119,7 @@ func (a *ConversationAudit) RuleNames() []string {
 }
 
 type ConversationAuditFinding struct {
+	Source   string `json:"source,omitempty"`
 	Category string `json:"category"`
 	Rule     string `json:"rule"`
 	Path     string `json:"path"`

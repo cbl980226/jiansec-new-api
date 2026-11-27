@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/conversationprivacy"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -161,7 +162,7 @@ func (s *SocketResponse) Stopped() *types.NewAPIError {
 func StartRealtime(c *gin.Context) {
 	policy := operation_setting.GetConversationAuditPolicy()
 	plan := planForPolicy(policy)
-	inspection := newConversationInspection(policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), common.GetContextKeyString(c, constant.ContextKeyOriginalModel), common.GetContextKeyInt(c, constant.ContextKeyChannelId), types.RelayFormatOpenAIRealtime)
+	inspection := newConversationInspection(policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), requestGroup(c), common.GetContextKeyString(c, constant.ContextKeyOriginalModel), common.GetContextKeyInt(c, constant.ContextKeyChannelId), types.RelayFormatOpenAIRealtime, "")
 	if plan == nil {
 		if inspection == nil {
 			return
@@ -238,7 +239,7 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 	}
 	call := attemptCall(c, info)
 	if plan.policy != nil && info.ChannelMeta != nil {
-		plan.realtimeInspection = newConversationInspection(plan.policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), call.Group, call.Model, info.ChannelId, types.RelayFormatOpenAIRealtime)
+		plan.realtimeInspection = newConversationInspection(plan.policy, common.GetContextKeyString(c, constant.ContextKeyUserGroup), call.Group, call.Model, info.ChannelId, types.RelayFormatOpenAIRealtime, "")
 		plan.inspection = plan.realtimeInspection
 	}
 	r := &Realtime{c: c, ctx: c.Request.Context(), plan: plan, request: c.GetString(common.RequestIdKey), toClient: toClient, toTarget: toTarget, responses: map[string]*realtimeResponse{}}
@@ -298,11 +299,17 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 	call := r.call
 	call.Stage, call.Format, call.Body = StageIngress, string(types.RelayFormatOpenAIResponses), view
 	var audit *audittypes.ConversationAudit
+	var event conversationInspection
 	outcome := Outcome{Body: view}
 	if inspection := r.plan.realtimeInspection; inspection != nil && inspection.Mode != "off" {
 		audit = &audittypes.ConversationAudit{Protocol: r.call.Format, Mode: inspection.Mode, Group: inspection.Group, MatchedExceptions: inspection.MatchedExceptions, PolicyVersion: inspection.PolicyVersion}
-		event := *inspection
+		event = *inspection
 		event.ConversationAudit = audit
+		if event.counter != nil {
+			event.counter = conversationprivacy.NewRuleTypeCounter()
+			audit.HitSource = inspection.HitSource
+			audit.HitsBySource = event.counter.Hits
+		}
 		body, immutable, err := event.scanBody(r.ctx, view, nil, &r.plan.media, false, nil)
 		switch {
 		case err != nil:
@@ -321,19 +328,24 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 		}
 	}
 	if outcome.Failed == nil && outcome.Rejected == nil {
+		if r.plan.privacyChannels != nil {
+			call.privacyCounter = event.counter
+			if call.privacyCounter == nil {
+				call.privacyCounter = conversationprivacy.NewRuleTypeCounter()
+			}
+		}
 		outcome = r.plan.runAudited(r.ctx, call, &audit)
 	}
 	// A later ingress processor may have changed the event after the original
 	// inspection. Check the exact view about to be written back to the socket.
-	if policy := r.plan.realtimeInspection; audit != nil && policy != nil && policy.options != nil && policy.checkBeforeSend() && outcome.Rejected == nil && outcome.Failed == nil {
-		event := *policy
+	if audit != nil && event.options != nil && event.checkBeforeSend() && outcome.Rejected == nil && outcome.Failed == nil {
 		event.ConversationAudit = audit
 		event.replacedInput = !bytes.Equal(call.Body, view)
 		attempt := event.attempt("unknown", "unchecked")
 		if r.call.Channel != nil {
 			attempt.ChannelID = r.call.Channel.ID
 		}
-		checked, decision := event.checkFinal(r.ctx, outcome.Body, nil, true, &r.plan.media, &attempt)
+		checked, decision := event.checkFinal(r.ctx, types.RelayFormat(call.Format), outcome.Body, nil, true, &r.plan.media, &attempt)
 		event.recordFinalFindings(attempt)
 		outcome.Body, outcome.Rejected, outcome.Failed = checked, decision.Rejected, decision.Failed
 	}
