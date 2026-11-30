@@ -186,7 +186,11 @@ it('keeps all quick actions visible without opening a menu', async () => {
   }
 })
 
-function LoadingFixture(props: { loading: boolean; onSearch: () => void }) {
+function LoadingFixture(props: {
+  loading: boolean
+  onSearch: () => void
+  inlineMobile?: boolean
+}) {
   const table = useReactTable({
     data: [],
     columns: [],
@@ -196,6 +200,7 @@ function LoadingFixture(props: { loading: boolean; onSearch: () => void }) {
     <LogsFilterToolbar
       table={table}
       compactMobile
+      inlineMobile={props.inlineMobile}
       mobilePinnedFilters={<span>Date Range</span>}
       primaryFilters={null}
       hasActiveFilters={false}
@@ -205,6 +210,26 @@ function LoadingFixture(props: { loading: boolean; onSearch: () => void }) {
     />
   )
 }
+
+it('keeps pinned filters and actions together in a wrapping row when inline mobile layout is requested', async () => {
+  const original = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...original(query),
+    matches: query === '(max-width: 640px)',
+  }))
+  const onSearch = vi.fn()
+  const user = userEvent.setup()
+  render(<LoadingFixture inlineMobile loading={false} onSearch={onSearch} />)
+
+  const actions = screen.getByRole('group', { name: 'Actions' })
+  const row = screen.getByText('Date Range').closest('.flex-wrap')
+  expect(row).toContainElement(actions)
+  expect(screen.queryByRole('button', { name: 'Collapse' })).toBeNull()
+  await user.click(within(actions).getByRole('button', { name: 'Search' }))
+  expect(onSearch).toHaveBeenCalledOnce()
+  await user.click(within(actions).getByRole('button', { name: 'Filter' }))
+  expect(await screen.findByRole('dialog', { name: 'Filter' })).toBeVisible()
+})
 
 it('keeps Search visible while loading and prevents repeated searches', async () => {
   const original = window.matchMedia

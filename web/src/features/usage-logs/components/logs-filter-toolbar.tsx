@@ -45,6 +45,7 @@ interface LogsFilterToolbarProps<TData> {
   primaryFilters: ReactNode
   advancedFilters?: ReactNode
   compactMobile?: boolean
+  inlineMobile?: boolean
   compactDesktop?: boolean
   showViewOptions?: boolean
   mobilePinnedFilters?: ReactNode
@@ -146,6 +147,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
       <Drawer open={mobileFiltersOpen} onOpenChange={setMobileFiltersOpen}>
         <DataTableMobileFilterPanel
           compact={props.compactMobile}
+          inline={props.inlineMobile}
           className={props.className}
           actions={
             <>

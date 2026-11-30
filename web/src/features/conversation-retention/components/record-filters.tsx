@@ -69,6 +69,7 @@ export function RecordFilters<T extends ConversationSummary>(props: {
   const date = (
     <LogsFilterField wide>
       <CompactDateTimeRangePicker
+        className='max-sm:h-auto max-sm:min-h-9 max-sm:py-1.5 max-sm:text-start'
         start={
           props.filters.start_timestamp === undefined
             ? undefined
@@ -190,6 +191,7 @@ export function RecordFilters<T extends ConversationSummary>(props: {
   ].filter(Boolean).length
   return (
     <LogsFilterToolbar
+      inlineMobile
       showViewOptions={false}
       table={props.table}
       primaryFilters={

@@ -32,6 +32,7 @@ type DataTableMobileFilterPanelProps = {
   children: ReactNode
   actions: ReactNode
   compact?: boolean
+  inline?: boolean
   className?: string
 }
 
@@ -40,6 +41,34 @@ export function DataTableMobileFilterPanel(
 ) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(true)
+  const actions = (
+    <div
+      role='group'
+      aria-label={t('Actions')}
+      className={cn(
+        'flex items-center justify-end gap-1.5',
+        (props.compact || props.inline) &&
+          'min-w-0 flex-wrap [&>button]:h-auto [&>button]:min-h-9 [&>button]:max-w-full [&>button]:[overflow-wrap:anywhere] [&>button]:whitespace-normal',
+        props.inline && 'ms-auto max-w-full'
+      )}
+    >
+      {props.actions}
+    </div>
+  )
+
+  if (props.inline) {
+    return (
+      <div
+        className={cn(
+          'flex min-w-0 flex-wrap items-center gap-2',
+          props.className
+        )}
+      >
+        <div className='max-w-full min-w-0 flex-auto'>{props.children}</div>
+        {actions}
+      </div>
+    )
+  }
 
   return (
     <Collapsible
@@ -81,17 +110,7 @@ export function DataTableMobileFilterPanel(
             )}
           />
         </CollapsibleTrigger>
-        <div
-          role='group'
-          aria-label={t('Actions')}
-          className={cn(
-            'flex items-center justify-end gap-1.5',
-            props.compact &&
-              'min-w-0 flex-wrap [&>button]:h-auto [&>button]:min-h-9 [&>button]:max-w-full [&>button]:[overflow-wrap:anywhere] [&>button]:whitespace-normal'
-          )}
-        >
-          {props.actions}
-        </div>
+        {actions}
       </div>
     </Collapsible>
   )

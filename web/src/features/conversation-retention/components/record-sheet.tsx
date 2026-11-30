@@ -24,6 +24,7 @@ import { TruncatedCell } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Sheet,
@@ -43,7 +44,7 @@ import {
   getRecord,
   getSessionPrivacyHits,
 } from '../api'
-import type { ConversationSummary } from '../types'
+import type { ConversationSummary, PrivacyHit } from '../types'
 import { RecordContent } from './record-content'
 import { SessionRecords } from './session-records'
 
@@ -54,8 +55,8 @@ export function RecordSheet(props: {
   > &
     Partial<
       Pick<
-        ConversationSummary,
-        'request_count' | 'tool' | 'models' | 'conversation_key'
+        PrivacyHit,
+        'request_count' | 'tool' | 'models' | 'conversation_key' | 'rules'
       >
     >
   hit?: {
@@ -217,6 +218,23 @@ export function RecordSheet(props: {
           )}
         </SheetHeader>
         <div className='min-h-0 flex-1 overflow-y-auto p-4 sm:p-6'>
+          {props.privacyHit && !!props.record.rules?.length && (
+            <section aria-label={t('Matched rules')} className='mb-4 space-y-2'>
+              <h3 className='text-sm font-medium'>{t('Matched rules')}</h3>
+              <ul className='flex min-w-0 flex-wrap gap-1.5'>
+                {props.record.rules.map((rule) => (
+                  <li key={rule} className='max-w-full min-w-0'>
+                    <Badge
+                      variant='outline'
+                      className='h-auto max-w-full [overflow-wrap:anywhere] whitespace-normal'
+                    >
+                      {rule}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {grouped ? (
             <SessionRecords
               key={conversationKey}

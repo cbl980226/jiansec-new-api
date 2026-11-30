@@ -142,8 +142,16 @@ function renderViewer(
   )
 }
 
-it('lists only matching requests and opens the selected privacy hit', async () => {
-  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+function mockMobileViewport() {
+  const originalMatchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...originalMatchMedia(query),
+    matches: query === '(max-width: 640px)',
+  }))
+}
+
+function mockPrivacyHitReads() {
+  return vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url.endsWith('/records/18')) {
       return {
         data: {
@@ -175,7 +183,7 @@ it('lists only matching requests and opens the selected privacy hit', async () =
                 mode: 'audit',
                 action: 'observed',
                 protocol: 'embeddings',
-                rules: ['staff-reference'],
+                rules: ['staff-reference', 'billing-contact'],
                 categories: ['email', 'ip', 'phone'],
               },
             ],
@@ -191,16 +199,36 @@ it('lists only matching requests and opens the selected privacy hit', async () =
       },
     }
   })
+}
+
+it('lists only matching requests and opens the selected privacy hit', async () => {
+  const get = mockPrivacyHitReads()
   renderViewer()
   await userEvent.click(screen.getByRole('tab', { name: 'Privacy hits' }))
   const row = await screen.findByRole('row', { name: /Shared session title/ })
+  expect(
+    within(row).getByText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+  ).toHaveClass('whitespace-nowrap')
+  expect(
+    screen.getByRole('columnheader', { name: 'Conversation' }).className
+  ).not.toMatch(/(?:^|\s)w-(?!auto(?:\s|$))/)
+  expect(
+    screen.getByRole('columnheader', { name: 'Handling result' }).className
+  ).toMatch(/(?:^|\s)w-(?:\d|\[)/)
   expect(within(row).getByText('8 calls')).toBeInTheDocument()
   expect(within(row).getByText('alice')).toBeInTheDocument()
   expect(within(row).getByText('embeddings')).toBeInTheDocument()
-  expect(within(row).getByText('staff-reference')).toBeInTheDocument()
   expect(within(row).getByText('Recorded only')).toBeInTheDocument()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Matched rules' })
+  ).toBeNull()
+  expect(within(row).queryAllByText('staff-reference')).toHaveLength(0)
+  expect(within(row).queryAllByText('billing-contact')).toHaveLength(0)
+  expect(
+    within(row).getByText('Email address', { ignore: '[inert] *' })
+  ).toBeVisible()
   await userEvent.click(
-    within(row).getByRole('button', { name: 'Show all tags' })
+    within(row).getByRole('button', { name: 'Privacy category' })
   )
   expect(await screen.findByText('Phone number')).toBeInTheDocument()
   expect(get).not.toHaveBeenCalledWith('/api/conversation-retention/records/18')
@@ -208,6 +236,50 @@ it('lists only matching requests and opens the selected privacy hit', async () =
   fireEvent.click(row)
   expect(await screen.findByText('Matched request body')).toBeInTheDocument()
   expect(get).toHaveBeenCalledWith('/api/conversation-retention/records/18')
+  const rules = within(
+    within(screen.getByRole('dialog')).getByRole('region', {
+      name: 'Matched rules',
+    })
+  )
+  expect(rules.getByText('staff-reference')).toBeVisible()
+  expect(rules.getByText('billing-contact')).toBeVisible()
+})
+
+it('shows privacy hit evidence on mobile and opens the request from its summary', async () => {
+  mockMobileViewport()
+  const get = mockPrivacyHitReads()
+  renderViewer()
+  await userEvent.click(screen.getByRole('tab', { name: 'Privacy hits' }))
+
+  const summary = await screen.findByRole('button', {
+    name: 'Shared session title',
+  })
+  const card = within(screen.getByRole('article'))
+  expect(card.getByRole('time')).toHaveTextContent('Hit time')
+  expect(card.getByText('alice')).toBeVisible()
+  expect(card.getByText('embeddings')).toBeVisible()
+  expect(card.getByText('Record only')).toBeVisible()
+  expect(card.getByText('Recorded only')).toBeVisible()
+  expect(card.queryByText('Matched rules')).toBeNull()
+  expect(card.queryAllByText('staff-reference')).toHaveLength(0)
+  expect(card.queryAllByText('billing-contact')).toHaveLength(0)
+  expect(card.getByText('Email address', { ignore: '[inert] *' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Clean up' })).toBeNull()
+
+  await userEvent.click(card.getByRole('button', { name: 'Privacy category' }))
+  expect(await screen.findByText('Phone number')).toBeVisible()
+  expect(get).not.toHaveBeenCalledWith('/api/conversation-retention/records/18')
+  await userEvent.keyboard('{Escape}')
+  await userEvent.click(summary)
+  expect(await screen.findByText('Matched request body')).toBeVisible()
+  expect(get).toHaveBeenCalledWith('/api/conversation-retention/records/18')
+  const rules = within(
+    within(screen.getByRole('dialog')).getByRole('region', {
+      name: 'Matched rules',
+    })
+  )
+  expect(rules.getByText('staff-reference')).toBeVisible()
+  expect(rules.getByText('billing-contact')).toBeVisible()
 })
 
 it('refuses ordinary users without requesting any conversation records', () => {
@@ -829,6 +901,49 @@ it('folds only an exact complete history and keeps repeated new messages and tru
   ).not.toBeInTheDocument()
 })
 
+function renderMobileConversation(title = '') {
+  mockMobileViewport()
+  mockRecordReads(basicRecord, title)
+  renderViewer()
+}
+
+it('opens a conversation from its mobile summary and selects it by title during cleanup', async () => {
+  const title = 'Review the draft release notes'
+  renderMobileConversation(title)
+
+  const summary = await screen.findByRole('button', { name: title })
+  expect(summary).toHaveAttribute('aria-haspopup', 'dialog')
+  expect(within(summary).getByText(title)).toBeVisible()
+  expect(screen.getByText(basicRecord.username)).toBeVisible()
+  expect(screen.getByText(basicRecord.model)).toBeVisible()
+  expect(screen.getByText(basicRecord.tool)).toBeVisible()
+
+  await userEvent.click(summary)
+  const dialog = await screen.findByRole('dialog')
+  await userEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Clean up' }))
+
+  const checkbox = screen.getByRole('checkbox', { name: `Select ${title}` })
+  expect(checkbox).not.toBeChecked()
+  expect(screen.queryByRole('button', { name: title })).toBeNull()
+  await userEvent.click(screen.getByText(title))
+  expect(checkbox).toBeChecked()
+})
+
+it('selects an untitled mobile conversation by its displayed fallback', async () => {
+  renderMobileConversation()
+  await screen.findByRole('button', { name: 'No text content' })
+  await userEvent.click(screen.getByRole('button', { name: 'Clean up' }))
+
+  const checkbox = screen.getByRole('checkbox', {
+    name: 'Select No text content',
+  })
+  const title = screen.getByText('No text content')
+  expect(title).toBeVisible()
+  await userEvent.click(title)
+  expect(checkbox).toBeChecked()
+})
+
 it('selects conversation rows for cleanup and leaves records intact on cancel', async () => {
   mockRecordReads(basicRecord)
   const post = vi.spyOn(api, 'post')
@@ -857,7 +972,7 @@ it('selects conversation rows for cleanup and leaves records intact on cancel', 
   expect(post).not.toHaveBeenCalled()
 })
 
-it('keeps long conversation titles bounded when entering cleanup selection', async () => {
+it('gives long conversation titles the remaining width when browsing and selecting for cleanup', async () => {
   const title = `Generate the session title from this JSON array of human messages: ${JSON.stringify(
     [
       {
@@ -871,17 +986,29 @@ it('keeps long conversation titles bounded when entering cleanup selection', asy
   renderViewer()
 
   const browsingTitle = await screen.findByText(title)
-  const widthLimit = '[class~="max-w-[25rem]"]'
-  expect(browsingTitle.closest(widthLimit)).toBeInTheDocument()
+  const fixedTitleLimit = '[class~="max-w-[25rem]"]'
+  expect(browsingTitle.closest(fixedTitleLimit)).toBeNull()
   expect(browsingTitle.closest('.truncate')).toBeInTheDocument()
-  const browsingColumns = screen
-    .getAllByRole('columnheader', { hidden: true })
-    .map((header) => header.style.width)
+
+  const columnWidths = () =>
+    screen
+      .getAllByRole('columnheader', { hidden: true })
+      .map((header) =>
+        [...header.classList].find((name) => name.startsWith('w-'))
+      )
+  const browsingWidths = columnWidths()
+  expect(
+    screen.getByRole('columnheader', { name: 'Conversation' }).className
+  ).not.toMatch(/(?:^|\s)w-(?!auto(?:\s|$))/)
+  expect(screen.getByRole('columnheader', { name: 'Model' })).toHaveClass(
+    'w-48'
+  )
+  expect(screen.getByRole('columnheader', { name: 'Tool' })).toHaveClass('w-24')
   expect(screen.getByRole('button', { name: 'Details' })).toBeVisible()
 
   await userEvent.click(screen.getByRole('button', { name: 'Clean up' }))
   const selectableTitle = screen.getByText(title)
-  expect(selectableTitle.closest(widthLimit)).toBeInTheDocument()
+  expect(selectableTitle.closest(fixedTitleLimit)).toBeNull()
   expect(selectableTitle.closest('.truncate')).toBeInTheDocument()
   expect(selectableTitle.closest('label')?.className).not.toMatch(
     /(?:^|\s)(?:[\w-]+:)*p[ytb]?-(?!0(?:\s|$))/
@@ -889,18 +1016,11 @@ it('keeps long conversation titles bounded when entering cleanup selection', asy
   expect(selectableTitle.closest('td')).toHaveClass(
     '[&:has([role=checkbox])]:pr-4'
   )
-  expect(
-    screen
-      .getAllByRole('columnheader', { hidden: true })
-      .map((header) => header.style.width)
-  ).toEqual(browsingColumns)
+  expect(columnWidths()).toEqual(browsingWidths)
   expect(
     screen.queryByRole('button', { name: 'Details' })
   ).not.toBeInTheDocument()
   const checkboxName = { name: /^Select Generate the session title/ }
-  expect(
-    screen.getByRole('checkbox', checkboxName).closest(widthLimit)
-  ).toBeInTheDocument()
   await userEvent.click(selectableTitle)
   expect(screen.getByRole('checkbox', checkboxName)).toBeChecked()
 })

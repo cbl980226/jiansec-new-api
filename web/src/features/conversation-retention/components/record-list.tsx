@@ -18,12 +18,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
+import type { TFunction } from 'i18next'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import {
   BadgeListCell,
+  DataTableCardGrid,
   DataTablePage,
   DataTableRow,
   TruncatedCell,
@@ -47,6 +49,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getPrivacyHits, getRecords } from '../api'
 import {
+  auditModeLabels,
   privacyActionColors,
   privacyActionLabels,
   privacyCategoryLabel,
@@ -61,23 +64,28 @@ import type {
 import { useConversationCleanup } from '../use-conversation-cleanup'
 import { AuditSettingsDialog } from './audit-policy-settings'
 import { CleanupActions } from './cleanup-actions'
+import { ConversationMobileCard } from './conversation-mobile-card'
 import { HitStatistics } from './hit-statistics'
 import { RecordFilters } from './record-filters'
 import { RecordSheet } from './record-sheet'
 
 type ListedRecord = ConversationSummary | PrivacyHit
 const emptyRecords: ListedRecord[] = []
-// Keep the shared columns aligned as the remaining columns change between views.
-const columnWidths: Record<string, string> = {
-  title: 'w-[25rem]',
+const sessionColumnWidths: Record<string, string> = {
   created_at: 'w-40',
   username: 'w-[7.5rem]',
-  categories: 'w-[10.75rem]',
-  protocol: 'w-32',
-  rules: 'w-40',
-  mode: 'w-[5.5rem]',
-  tool: 'w-[7.5rem]',
+  models: 'w-48',
+  tool: 'w-24',
   actions: 'w-24',
+}
+const hitColumnWidths: Record<string, string> = {
+  created_at: 'w-40',
+  username: 'w-24',
+  protocol: 'w-24 min-[1400px]:w-[7.5rem]',
+  categories: 'w-32 min-[1400px]:w-40',
+  mode: 'w-[5.5rem] min-[1400px]:w-[6.5rem]',
+  action: 'w-28 min-[1400px]:w-[8.5rem]',
+  actions: 'w-[6.5rem]',
 }
 // The latest request ID of a session changes as new requests arrive.
 function selectionKey(row: ConversationSummary) {
@@ -89,6 +97,18 @@ function selectionKey(row: ConversationSummary) {
         row.session_id,
       ])
     : String(row.id)
+}
+
+function conversationCallLabel(
+  row: ConversationSummary,
+  t: TFunction,
+  locale: string | undefined
+) {
+  if (!row.conversation_key) return t('Independent request')
+  if (row.request_count === 1) return t('1 call')
+  return t('{{calls}} calls', {
+    calls: formatNumber(row.request_count, locale),
+  })
 }
 
 export function RecordList(props: {
@@ -108,7 +128,7 @@ export function RecordList(props: {
   const [draft, setDraft] = useState<
     Omit<ConversationFilters, 'p' | 'page_size'>
   >({})
-  const [selected, setSelected] = useState<ConversationSummary | null>(null)
+  const [selected, setSelected] = useState<ListedRecord | null>(null)
   const [selection, setSelection] = useState<Map<string, number> | null>(null)
   const cleanup = useConversationCleanup()
   const invalidRange =
@@ -167,38 +187,20 @@ export function RecordList(props: {
       ),
     },
     {
-      id: 'rules',
-      header: t('Matched rules'),
-      cell: ({ row }) => {
-        const rules = 'rules' in row.original ? row.original.rules : undefined
-        if (!rules?.length) return '—'
-        return (
-          <BadgeListCell
-            expandable
-            max={1}
-            items={rules.map((rule) => (
-              <Badge key={rule} variant='outline'>
-                {rule}
-              </Badge>
-            ))}
-          />
-        )
-      },
-    },
-    {
       id: 'categories',
       header: t('Privacy category'),
       cell: ({ row }) =>
         'categories' in row.original && (
-          <div className='w-[8.75rem] max-w-full'>
+          <div className='min-w-0'>
             <BadgeListCell
               fitWidth
               expandable
+              expandLabel={t('Privacy category')}
               items={row.original.categories.map((category) => (
                 <Badge
                   key={category}
                   variant='secondary'
-                  className='bg-info/10 text-info'
+                  className='bg-info/10 text-info h-auto min-h-5 max-w-full [overflow-wrap:anywhere] whitespace-normal'
                 >
                   {privacyCategoryLabel(t, category)}
                 </Badge>
@@ -212,8 +214,8 @@ export function RecordList(props: {
       header: t('Policy mode'),
       cell: ({ row }) =>
         'mode' in row.original && (
-          <span className='text-muted-foreground font-mono text-xs'>
-            {row.original.mode}
+          <span className='text-muted-foreground text-xs leading-tight [overflow-wrap:anywhere] whitespace-normal'>
+            {t(auditModeLabels[row.original.mode])}
           </span>
         ),
     },
@@ -226,7 +228,7 @@ export function RecordList(props: {
             variant={privacyActionColors[row.original.action]}
             type='badge'
             copyable={false}
-            className='bg-muted data-[action=replaced]:bg-success/10 data-[action=blocked]:bg-destructive/10'
+            className='bg-muted data-[action=replaced]:bg-success/10 data-[action=blocked]:bg-destructive/10 h-auto min-h-5 py-0.5 [&>span]:leading-tight [&>span]:[overflow-wrap:anywhere] [&>span]:whitespace-normal'
             data-action={row.original.action}
             label={t(privacyActionLabels[row.original.action])}
           />
@@ -257,9 +259,7 @@ export function RecordList(props: {
       accessorKey: 'tool',
       header: t('Tool'),
       cell: ({ row }) => (
-        <TruncatedCell className='max-w-[7.5rem]' tabIndex={0}>
-          {row.original.tool || '—'}
-        </TruncatedCell>
+        <TruncatedCell tabIndex={0}>{row.original.tool || '—'}</TruncatedCell>
       ),
     },
   ]
@@ -268,19 +268,11 @@ export function RecordList(props: {
       accessorKey: 'title',
       header: t('Conversation'),
       cell: ({ row }) => {
-        let calls = t('Independent request')
-        if (row.original.conversation_key) {
-          calls =
-            row.original.request_count === 1
-              ? t('1 call')
-              : t('{{calls}} calls', {
-                  calls: formatNumber(row.original.request_count, locale),
-                })
-        }
+        const calls = conversationCallLabel(row.original, t, locale)
         const title = row.original.title || t('No text content')
         if (selection) {
           return (
-            <Label className='max-w-[25rem] min-w-0 cursor-pointer gap-3'>
+            <Label className='w-full min-w-0 cursor-pointer gap-3'>
               <Checkbox
                 checked={selection.has(selectionKey(row.original))}
                 onCheckedChange={(checked) =>
@@ -306,7 +298,12 @@ export function RecordList(props: {
         return (
           <div className='min-w-0'>
             <TruncatedCell
-              className='max-w-[25rem] text-sm font-medium'
+              className='text-sm font-medium'
+              contentClassName={
+                privacyHits
+                  ? 'line-clamp-2 [overflow-wrap:anywhere] whitespace-normal'
+                  : undefined
+              }
               tabIndex={0}
             >
               {title}
@@ -321,11 +318,17 @@ export function RecordList(props: {
     {
       accessorKey: 'created_at',
       header: privacyHits ? t('Hit time') : t('Last activity'),
-      cell: ({ row }) => (
-        <span className='font-mono text-xs whitespace-nowrap tabular-nums'>
-          {dayjs.unix(row.original.created_at).format('YYYY-MM-DD HH:mm:ss')}
-        </span>
-      ),
+      cell: ({ row }) => {
+        const timestamp = dayjs.unix(row.original.created_at)
+        return (
+          <time
+            dateTime={timestamp.toISOString()}
+            className='font-mono text-xs whitespace-nowrap tabular-nums'
+          >
+            {timestamp.format('YYYY-MM-DD HH:mm:ss')}
+          </time>
+        )
+      },
     },
     {
       accessorKey: 'username',
@@ -409,6 +412,9 @@ export function RecordList(props: {
     manualFiltering: true,
     manualPagination: true,
   })
+  const emptyTitle = query.isError
+    ? t('Failed to load conversation records')
+    : t('No records')
   return (
     <SectionPageLayout stackActionsOnMobile={selection !== null}>
       <SectionPageLayout.Title>
@@ -456,9 +462,12 @@ export function RecordList(props: {
             setDraft({})
             setPage({ p: 1, page_size: page.page_size })
           }}
-          className='gap-4'
+          className='gap-3 sm:gap-4'
         >
-          <TabsList aria-label={t('Conversation audit')}>
+          <TabsList
+            aria-label={t('Conversation audit')}
+            className='max-sm:grid max-sm:min-h-8 max-sm:w-full max-sm:grid-cols-3 max-sm:items-stretch max-sm:group-data-horizontal/tabs:h-auto max-sm:[&>[role=tab]]:h-auto max-sm:[&>[role=tab]]:[overflow-wrap:anywhere] max-sm:[&>[role=tab]]:whitespace-normal'
+          >
             <TabsTrigger value='all'>{t('All conversations')}</TabsTrigger>
             <TabsTrigger value='hits'>{t('Privacy hits')}</TabsTrigger>
             <TabsTrigger value='stats'>{t('Hit statistics')}</TabsTrigger>
@@ -477,7 +486,7 @@ export function RecordList(props: {
               />
             </TabsContent>
           ) : (
-            <TabsContent value={view} className='space-y-4'>
+            <TabsContent value={view} className='space-y-3 sm:space-y-4'>
               <RecordFilters
                 privacyHits={privacyHits}
                 table={table}
@@ -539,7 +548,7 @@ export function RecordList(props: {
                 className={cn(
                   'conversation-records-table bg-card overflow-hidden rounded-2xl border [&_table]:table-fixed [&>div:last-child]:border-t [&>div:last-child]:px-4 [&>div:last-child]:py-3',
                   privacyHits
-                    ? '[&_table]:min-w-[92rem]'
+                    ? '[&_table]:min-w-[58rem]'
                     : '[&_table]:min-w-[72rem]'
                 )}
               >
@@ -549,11 +558,37 @@ export function RecordList(props: {
                   isLoading={query.isPending}
                   isFetching={query.isFetching}
                   fixedHeight={false}
+                  mobile={
+                    <DataTableCardGrid
+                      table={table}
+                      isLoading={query.isPending}
+                      emptyTitle={emptyTitle}
+                      gridClassName='grid grid-cols-1'
+                      getRowClassName={(row) =>
+                        cn(
+                          'border-border/70 rounded-none border-0 border-b px-3.5 py-3 last:border-b-0',
+                          selection?.has(selectionKey(row.original)) &&
+                            'bg-primary/5'
+                        )
+                      }
+                      renderCard={(row) => (
+                        <ConversationMobileCard
+                          row={row}
+                          calls={conversationCallLabel(row.original, t, locale)}
+                          checked={selection?.has(selectionKey(row.original))}
+                          onCheckedChange={(checked) =>
+                            toggleRows([row.original], checked)
+                          }
+                          onOpen={() => setSelected(row.original)}
+                        />
+                      )}
+                    />
+                  }
                   paginationInFooter={false}
                   toolbarProps={null}
                   className='space-y-0 sm:space-y-0'
                   tableClassName='rounded-none border-0'
-                  tableHeaderClassName='bg-muted/50 [&_th]:h-11 [&_th]:px-4 [&_th]:text-[13px] [&_th]:font-medium [&_th]:text-foreground'
+                  tableHeaderClassName='bg-muted/50 [&_th]:h-11 [&_th]:text-[13px] [&_th]:font-medium [&_th]:text-foreground'
                   renderRow={
                     privacyHits
                       ? (row, helpers) => (
@@ -591,17 +626,23 @@ export function RecordList(props: {
                   }
                   getColumnClassName={(columnId, kind) =>
                     cn(
-                      'px-4 text-[13px]',
-                      kind === 'header' && columnWidths[columnId],
+                      'text-[13px]',
+                      privacyHits ? 'px-2.5' : 'px-4',
+                      kind === 'header' &&
+                        (privacyHits ? hitColumnWidths : sessionColumnWidths)[
+                          columnId
+                        ],
+                      privacyHits &&
+                        kind === 'header' &&
+                        'leading-tight [overflow-wrap:anywhere] whitespace-normal',
+                      privacyHits &&
+                        columnId === 'actions' &&
+                        '[&_button]:h-auto [&_button]:min-h-7 [&_button]:max-w-full [&_button]:py-1 [&_button]:whitespace-normal',
                       columnId === 'title' && '[&:has([role=checkbox])]:pr-4',
                       columnId === 'actions' && 'text-right'
                     )
                   }
-                  emptyTitle={
-                    query.isError
-                      ? t('Failed to load conversation records')
-                      : t('No records')
-                  }
+                  emptyTitle={emptyTitle}
                 />
               </div>
               {selected !== null && (
