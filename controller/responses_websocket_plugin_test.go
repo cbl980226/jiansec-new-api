@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -343,6 +346,41 @@ func readRetainedWSConversations(t *testing.T) []model.ConversationDetail {
 	return details
 }
 
+// The peer can receive a frame before the gateway returns from Write. Hold
+// that return for response.done until the gateway closes the connection.
+type realtimeDoneListener struct {
+	net.Listener
+	ctx context.Context
+}
+
+func (l realtimeDoneListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(l.ctx)
+	return &realtimeDoneConn{Conn: conn, ctx: ctx, cancel: cancel}, nil
+}
+
+type realtimeDoneConn struct {
+	net.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (c *realtimeDoneConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err == nil && bytes.Contains(p[:n], []byte(`"type":"response.done"`)) {
+		<-c.ctx.Done()
+	}
+	return n, err
+}
+
+func (c *realtimeDoneConn) Close() error {
+	c.cancel()
+	return c.Conn.Close()
+}
+
 func TestConversationRetentionRealtimeTextAndTools(t *testing.T) {
 	enableWSConversationPrivacy(t)
 	for _, tc := range []struct {
@@ -392,7 +430,9 @@ func TestConversationRetentionRealtimeTextAndTools(t *testing.T) {
 				c.Set(common.RequestIdKey, "retention-realtime")
 				Relay(c, types.RelayFormatOpenAIRealtime)
 			})
-			gateway := httptest.NewServer(engine)
+			gateway := httptest.NewUnstartedServer(engine)
+			gateway.Listener = realtimeDoneListener{Listener: gateway.Listener, ctx: t.Context()}
+			gateway.Start()
 			defer gateway.Close()
 			headers := http.Header{"Authorization": []string{"Bearer sk-" + fixture.token.Key}}
 			if header != "" {

@@ -41,8 +41,15 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	// The request plugins answer the client and cancel upstream responses
 	// from either reader, so each socket takes one writer at a time.
 	retention := conversation.NewRealtime(c)
-	defer retention.Close()
 	var clientWriteMu, targetWriteMu sync.Mutex
+	defer func() {
+		// Closing the socket unblocks a stalled write. A frame already delivered
+		// must finish its ServerEvent before Close finalizes pending responses.
+		_ = clientConn.Close()
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		retention.Close()
+	}()
 	writeClient := func(message []byte) error {
 		clientWriteMu.Lock()
 		defer clientWriteMu.Unlock()
