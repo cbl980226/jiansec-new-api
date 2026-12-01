@@ -901,19 +901,18 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 			if plan != nil {
 				media = &plan.media
 			}
-			patched, immutable, err := inspection.scanBody(ctx, input.Body, nil, media, false, nil)
-			switch {
-			case err != nil && inspection.Mode != "audit":
-				result.Failed = &Failure{Class: "inspection_failed", Detail: err.Error()}
-			case immutable || inspection.Mode == "block" && len(inspection.Findings) > 0:
-				result.Rejected = &Rejection{Code: "sensitive_content"}
-			case err == nil:
-				inspection.replacedInput = !bytes.Equal(input.Body, patched)
-				result.Body = patched
-			}
-			if result.Failed != nil || result.Rejected != nil {
+			outcome, err := inspection.inspectIngress(ctx, input.Body, nil, media, nil)
+			if outcome.Failed != nil || outcome.Rejected != nil {
+				result.Failed, result.Rejected = outcome.Failed, outcome.Rejected
+				if result.Failed != nil {
+					result.Failed.Detail = err.Error()
+				}
 				result.Reply = []byte("null")
 				return result
+			}
+			result.Body = outcome.Body
+			if !bytes.Equal(input.Body, result.Body) {
+				inspection.recordIngressReplacement()
 			}
 		}
 	}

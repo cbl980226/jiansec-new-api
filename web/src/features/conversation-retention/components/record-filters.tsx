@@ -33,6 +33,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getModels } from '../api'
 import { auditModeLabels } from '../audit-policy'
+import { conversationQueryKeys } from '../query-keys'
 import type { ConversationFilters, ConversationSummary } from '../types'
 
 export function RecordFilters<T extends ConversationSummary>(props: {
@@ -47,7 +48,7 @@ export function RecordFilters<T extends ConversationSummary>(props: {
   const { t } = useTranslation()
   const userId = useAuthStore((state) => state.auth.user?.id)
   const models = useQuery({
-    queryKey: ['conversation-retention', userId, 'models'],
+    queryKey: [...conversationQueryKeys(userId).retained, 'models'],
     queryFn: getModels,
     enabled: !props.privacyHits,
     retry: false,

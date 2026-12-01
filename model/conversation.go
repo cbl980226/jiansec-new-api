@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -205,8 +207,16 @@ func summarizeConversationRecords(ctx context.Context, anchors []ConversationRec
 			}
 		}
 	}
-	for _, indexes := range byGroup {
-		title, err := loadConversationTitle(ctx, items[indexes[0]].ConversationRecord)
+	standaloneIndexes := make(map[int64]int)
+	for identity, indexes := range byGroup {
+		anchor := anchors[indexes[0]]
+		if identity.RecordID != 0 {
+			if !anchor.BodyExpired {
+				standaloneIndexes[anchor.ID] = indexes[0]
+			}
+			continue
+		}
+		title, err := loadSessionTitle(ctx, anchor)
 		if err != nil {
 			return nil, err
 		}
@@ -214,21 +224,54 @@ func summarizeConversationRecords(ctx context.Context, anchors []ConversationRec
 			items[i].Title = title
 		}
 	}
+	if err := loadStandaloneTitles(ctx, items, standaloneIndexes); err != nil {
+		return nil, err
+	}
 	return items, nil
 }
 
-// loadConversationTitle reads bounded batches in chronological order. It keeps
+// Read one body at a time while filling titles for the current page. A record
+// cleaned up or expired since the list query no longer supplies a title.
+func loadStandaloneTitles(ctx context.Context, items []ConversationSummary, indexes map[int64]int) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	records := DB.NamingStrategy.TableName("ConversationRecord")
+	bodies := DB.NamingStrategy.TableName("ConversationBody")
+	rows, err := DB.WithContext(ctx).Table(records+" AS r").Select("r.id, b.content").
+		Joins("LEFT JOIN "+bodies+" AS b ON b.record_id = r.id").
+		Where("r.id IN ?", slices.Collect(maps.Keys(indexes))).
+		Where("r.body_expired IS NULL OR r.body_expired = ?", false).Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var body *string
+		if err := rows.Scan(&id, &body); err != nil {
+			return err
+		}
+		if body == nil {
+			return errors.New("conversation body unavailable")
+		}
+		item := &items[indexes[id]]
+		item.Title, err = item.titleFromBody(*body)
+		if err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// loadSessionTitle reads bounded batches in chronological order. It keeps
 // looking through context-only calls without loading a whole session's bodies.
-func loadConversationTitle(ctx context.Context, anchor ConversationRecord) (string, error) {
+func loadSessionTitle(ctx context.Context, anchor ConversationRecord) (string, error) {
 	var createdAt, id int64
 	for {
 		query := DB.WithContext(ctx).Model(&ConversationRecord{}).Select("id, created_at").
-			Where("body_expired IS NULL OR body_expired = ?", false)
-		if anchor.ConversationKey == "" || anchor.SessionID == "" {
-			query = query.Where("id = ?", anchor.ID)
-		} else {
-			query = query.Where("conversation_key = ? AND user_id = ? AND tool = ? AND session_id = ?", anchor.ConversationKey, anchor.UserID, anchor.Tool, anchor.SessionID)
-		}
+			Where("body_expired IS NULL OR body_expired = ?", false).
+			Where("conversation_key = ? AND user_id = ? AND tool = ? AND session_id = ?", anchor.ConversationKey, anchor.UserID, anchor.Tool, anchor.SessionID)
 		if id > 0 {
 			query = query.Where("created_at > ? OR (created_at = ? AND id > ?)", createdAt, createdAt, id)
 		}
@@ -256,20 +299,25 @@ func loadConversationTitle(ctx context.Context, anchor ConversationRecord) (stri
 			if !ok {
 				return "", errors.New("conversation body unavailable")
 			}
-			var content types.ConversationContent
-			if err := common.UnmarshalJsonStr(string(body), &content); err != nil {
-				return "", err
-			}
-			if anchor.ConversationKey != "" && (content.Purpose == "title" || content.Purpose == "compact") {
-				continue
-			}
-			if title := conversationTitle(anchor.Tool, content.Input); title != "" {
-				return title, nil
+			title, err := anchor.titleFromBody(string(body))
+			if err != nil || title != "" {
+				return title, err
 			}
 		}
 		last := records[len(records)-1]
 		createdAt, id = last.CreatedAt, last.ID
 	}
+}
+
+func (record ConversationRecord) titleFromBody(body string) (string, error) {
+	var content types.ConversationContent
+	if err := common.UnmarshalJsonStr(body, &content); err != nil {
+		return "", err
+	}
+	if record.ConversationKey != "" && (content.Purpose == "title" || content.Purpose == "compact") {
+		return "", nil
+	}
+	return conversationTitle(record.Tool, content.Input), nil
 }
 
 var codexDesktopImageResult = regexp.MustCompile(`^\[From the result of view_image \(tool call [^()\s]+\):\]$`)

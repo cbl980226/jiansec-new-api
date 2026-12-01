@@ -2133,6 +2133,13 @@ func TestUnifiedPrivacyAllowsSendingAfterFinalReplacement(t *testing.T) {
 		require.NotNil(t, attempt)
 		assert.Equal(t, "not_sent", attempt.Outcome)
 		assert.True(t, ConversationAudit(c).InspectionFailed)
+
+		dryRun := DryRun(t.Context(), DryRunInput{Format: "openai", Path: "/v1/chat/completions", Body: []byte(raw)})
+		require.NotNil(t, dryRun.Failed)
+		assert.Equal(t, "inspection_failed", dryRun.Failed.Class)
+		assert.NotEmpty(t, dryRun.Failed.Detail)
+		assert.Equal(t, raw, string(dryRun.Body))
+		assert.JSONEq(t, "null", string(dryRun.Reply))
 	})
 }
 
@@ -2159,6 +2166,44 @@ func TestUnifiedPrivacyRealtimeVerifiesEventAfterIngress(t *testing.T) {
 	session := newRealtimeSession(t)
 	_, dropped := session.ClientEvent("session.update", []byte(`{"type":"session.update","session":{"instructions":"reach jane@example.org"}}`))
 	assert.True(t, dropped)
+}
+
+func TestUnifiedPrivacyRechecksUnchangedReplacement(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	const email = "staff@example.org"
+	const body = `{"messages":[{"role":"user","content":"staff@example.org"}]}`
+	for _, tc := range []struct {
+		finalCheck  string
+		disposition string
+		rejected    bool
+	}{{"reject", "reject", true}, {"off", "pass", false}} {
+		t.Run(tc.finalCheck, func(t *testing.T) {
+			useAuditPolicy(t, `{"version":2,"default_mode":"replace","categories":["email"],"replacement":"staff@example.org","final_check":"`+tc.finalCheck+`"}`)
+			preview, err := PreviewConversationAudit(t.Context(), operation_setting.GetConversationAuditPolicy(), AuditPreviewContext{}, email)
+			require.NoError(t, err)
+			assert.Equal(t, tc.disposition, preview.Disposition)
+			if tc.rejected {
+				assert.Nil(t, preview.Output)
+			} else {
+				require.NotNil(t, preview.Output)
+				assert.Equal(t, email, *preview.Output)
+			}
+
+			c := newContext(body, "default")
+			_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+			require.Nil(t, apiErr)
+			assert.Equal(t, body, string(storedBody(t, c)))
+			req, err := http.NewRequest(http.MethodPost, "https://upstream.example.test/v1/chat/completions", strings.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			_, apiErr = InspectUpstreamConversation(c, req, types.RelayFormatOpenAI, true)
+			assert.Equal(t, tc.rejected, apiErr != nil)
+
+			session := newRealtimeSession(t)
+			_, dropped := session.ClientEvent("session.update", []byte(`{"type":"session.update","session":{"instructions":"staff@example.org"}}`))
+			assert.Equal(t, tc.rejected, dropped)
+		})
+	}
 }
 
 func TestUnifiedPrivacyMultipartFinalFields(t *testing.T) {

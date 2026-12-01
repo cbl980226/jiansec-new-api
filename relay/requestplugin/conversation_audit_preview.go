@@ -44,43 +44,29 @@ func PreviewConversationAudit(ctx context.Context, policy *operation_setting.Con
 	}
 	inspection.counter = nil
 	inspection.options.Preview = &result.Matches
-	patched, _, err := inspection.scanBody(ctx, body, nil, nil, false, nil)
+	outcome, err := inspection.inspectIngress(ctx, body, nil, nil, nil)
 	inspection.options.Preview = nil
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		result.InspectionFailed = true
-		if mode != "audit" {
-			result.Disposition, result.Output = "reject", nil
-		}
-		return result, nil
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	if !inspection.HasFindings() {
-		return result, nil
+	// An accepted replacement can still match, even when its bytes stayed the same.
+	if outcome.Body != nil && mode == "replace" && inspection.HasFindings() && inspection.checkBeforeSend() {
+		if !bytes.Equal(outcome.Body, body) {
+			inspection.recordIngressReplacement()
+		}
+		var attempt types.ConversationAuditAttempt
+		patched, decision := inspection.checkFinal(ctx, format, outcome.Body, nil, true, nil, &attempt)
+		outcome = decision
+		outcome.Body = patched
 	}
-	switch mode {
-	case "audit":
-		result.Disposition = "audit"
-	case "block":
+	result.InspectionFailed = inspection.InspectionFailed
+	switch {
+	case outcome.Failed != nil || outcome.Rejected != nil:
 		result.Disposition, result.Output = "reject", nil
-	case "replace":
-		inspection.replacedInput = !bytes.Equal(body, patched)
-		if inspection.checkBeforeSend() {
-			attempt := types.ConversationAuditAttempt{}
-			var outcome Outcome
-			patched, outcome = inspection.checkFinal(ctx, format, patched, nil, true, nil, &attempt)
-			if outcome.Failed != nil {
-				result.InspectionFailed = true
-				result.Disposition, result.Output = "reject", nil
-				return result, nil
-			}
-			if outcome.Rejected != nil {
-				result.Disposition, result.Output = "reject", nil
-				return result, nil
-			}
-		}
-		output := gjson.GetBytes(patched, "messages.0.content").String()
+	case mode == "audit" && !result.InspectionFailed && inspection.HasFindings():
+		result.Disposition = "audit"
+	case !bytes.Equal(body, outcome.Body):
+		output := gjson.GetBytes(outcome.Body, "messages.0.content").String()
 		result.Output = &output
 		if output != text {
 			result.Disposition = "replace"

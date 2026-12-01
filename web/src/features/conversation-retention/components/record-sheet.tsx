@@ -44,6 +44,7 @@ import {
   getRecord,
   getSessionPrivacyHits,
 } from '../api'
+import { conversationQueryKeys } from '../query-keys'
 import type { ConversationSummary, PrivacyHit } from '../types'
 import { RecordContent } from './record-content'
 import { SessionRecords } from './session-records'
@@ -79,8 +80,7 @@ export function RecordSheet(props: {
   }>({ page: 1 })
   const hits = useQuery({
     queryKey: [
-      'conversation-retention',
-      userId,
+      ...conversationQueryKeys(userId).retained,
       'session-privacy-hits',
       conversationKey,
     ],
@@ -90,7 +90,11 @@ export function RecordSheet(props: {
     retry: false,
   })
   const query = useQuery({
-    queryKey: ['conversation-retention', userId, 'record', props.record.id],
+    queryKey: [
+      ...conversationQueryKeys(userId).retained,
+      'record',
+      props.record.id,
+    ],
     queryFn: () => getRecord(props.record.id),
     enabled: !grouped,
     gcTime: 0,

@@ -35,6 +35,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getRuleTypeStats } from '../api'
 import { hitSourceLabels, privacyCategoryLabel } from '../audit-policy'
+import { conversationQueryKeys } from '../query-keys'
 import type { HitSourceFilter, RuleTypeStat } from '../types'
 import { HitRequestTable } from './hit-request-table'
 
@@ -61,9 +62,7 @@ export function HitStatistics(props: { onBackToRules?: () => void }) {
         }
   const query = useQuery({
     queryKey: [
-      'conversation-retention',
-      userId,
-      'rule-type-stats',
+      ...conversationQueryKeys(userId).ruleStats,
       source,
       range,
       category,

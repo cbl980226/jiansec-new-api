@@ -37,6 +37,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getAuditSettings, saveAuditSettings } from '../api'
 import { auditPolicyDraft } from '../audit-policy'
+import { conversationQueryKeys } from '../query-keys'
 import type { AuditSettings } from '../types'
 import { AuditRuleEditor } from './audit-rule-fields'
 import {
@@ -63,14 +64,14 @@ export function AuditSettingsDialog(props: {
 
   const client = useQueryClient()
   const query = useQuery({
-    queryKey: ['conversation-retention', userId, 'audit-settings'],
+    queryKey: conversationQueryKeys(userId).settings,
     queryFn: getAuditSettings,
     enabled: open,
     retry: false,
   })
   const openDialog = useCallback(() => {
     void client.resetQueries({
-      queryKey: ['conversation-retention', userId, 'audit-settings'],
+      queryKey: conversationQueryKeys(userId).settings,
       exact: true,
     })
     setEditor(null)
@@ -99,12 +100,9 @@ export function AuditSettingsDialog(props: {
     mutationFn: saveAuditSettings,
     meta: { errorToast: false },
     onSuccess: (settings) => {
-      client.setQueryData(
-        ['conversation-retention', userId, 'audit-settings'],
-        settings
-      )
+      client.setQueryData(conversationQueryKeys(userId).settings, settings)
       void client.invalidateQueries({
-        queryKey: ['conversation-retention', userId, 'rule-type-stats'],
+        queryKey: conversationQueryKeys(userId).ruleStats,
       })
       closeDialog()
       toast.success(t('Saved successfully'))

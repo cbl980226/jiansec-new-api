@@ -29,6 +29,7 @@ import { formatNumber } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getSessionRecords } from '../api'
+import { conversationQueryKeys } from '../query-keys'
 import { RecordContent } from './record-content'
 
 export function SessionRecords(props: {
@@ -44,8 +45,7 @@ export function SessionRecords(props: {
   const userId = useAuthStore((state) => state.auth.user?.id)
   const query = useQuery({
     queryKey: [
-      'conversation-retention',
-      userId,
+      ...conversationQueryKeys(userId).retained,
       'session',
       props.conversationKey,
       page,

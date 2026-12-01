@@ -37,6 +37,7 @@ import {
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getCleanupTask, startCleanup } from './api'
+import { conversationQueryKeys } from './query-keys'
 
 export function useConversationCleanup() {
   const { t, i18n } = useTranslation()
@@ -50,7 +51,7 @@ export function useConversationCleanup() {
     isPending,
     refetch,
   } = useQuery({
-    queryKey: ['conversation-retention', userId, 'cleanup', taskId],
+    queryKey: [...conversationQueryKeys(userId).cleanup, taskId],
     queryFn: taskId ? () => getCleanupTask(taskId) : skipToken,
     enabled: taskId !== null,
     retry: false,
@@ -145,18 +146,9 @@ export function useConversationCleanup() {
 
   useEffect(() => {
     if (task?.status === 'succeeded') {
-      for (const resource of [
-        'records',
-        'models',
-        'record',
-        'session',
-        'privacy-hits',
-        'session-privacy-hits',
-      ]) {
-        void client.resetQueries({
-          queryKey: ['conversation-retention', userId, resource],
-        })
-      }
+      void client.resetQueries({
+        queryKey: conversationQueryKeys(userId).retained,
+      })
     }
   }, [task?.status, client, userId])
   const active =

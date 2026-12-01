@@ -54,6 +54,7 @@ import {
   privacyActionLabels,
   privacyCategoryLabel,
 } from '../audit-policy'
+import { conversationQueryKeys } from '../query-keys'
 import type {
   AuditSettings,
   ConversationFilters,
@@ -141,8 +142,7 @@ export function RecordList(props: {
   const invalid = invalidRange || invalidUser
   const query = useQuery<ConversationPage<ListedRecord>>({
     queryKey: [
-      'conversation-retention',
-      userId,
+      ...conversationQueryKeys(userId).retained,
       privacyHits ? 'privacy-hits' : 'records',
       page,
     ],

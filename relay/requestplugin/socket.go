@@ -310,24 +310,13 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 			audit.HitSource = inspection.HitSource
 			audit.HitsBySource = event.counter.Hits
 		}
-		body, immutable, err := event.scanBody(r.ctx, view, nil, &r.plan.media, false, nil)
-		switch {
-		case err != nil:
-			audit.InspectionFailed = true
-			if audit.Mode != "audit" {
-				outcome.Failed = &Failure{Class: "inspection_failed"}
-			}
-		case immutable || audit.Mode == "block" && len(audit.Findings) > 0:
-			markConversationFindings(audit.Findings, "blocked")
-			outcome.Rejected = &Rejection{Code: "sensitive_content"}
-		case audit.Mode == "replace" && !bytes.Equal(view, body):
-			if event.options == nil {
-				markConversationFindings(audit.Findings, "replaced")
-			}
-			call.Body = body
-		}
+		outcome, _ = event.inspectIngress(r.ctx, view, nil, &r.plan.media, nil)
 	}
 	if outcome.Failed == nil && outcome.Rejected == nil {
+		call.Body = outcome.Body
+		if !bytes.Equal(call.Body, view) {
+			event.recordIngressReplacement()
+		}
 		if r.plan.privacyChannels != nil {
 			call.privacyCounter = event.counter
 			if call.privacyCounter == nil {
@@ -340,7 +329,6 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 	// inspection. Check the exact view about to be written back to the socket.
 	if audit != nil && event.options != nil && event.checkBeforeSend() && outcome.Rejected == nil && outcome.Failed == nil {
 		event.ConversationAudit = audit
-		event.replacedInput = !bytes.Equal(call.Body, view)
 		attempt := event.attempt("unknown", "unchecked")
 		if r.call.Channel != nil {
 			attempt.ChannelID = r.call.Channel.ID

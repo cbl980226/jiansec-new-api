@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -17,6 +18,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
 )
 
@@ -75,9 +77,50 @@ type retentionReleasedOption struct {
 
 func (retentionReleasedOption) TableName() string { return "history_test_options" }
 
+// Counts database round trips while listing a page through the public model function.
+type conversationQueryCounter struct {
+	logger.Interface
+	reads int
+}
+
+func (c *conversationQueryCounter) Trace(context.Context, time.Time, func() (string, int64), error) {
+	c.reads++
+}
+
 func TestConversationRetentionDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
+			t.Run("standalone-page-titles", func(t *testing.T) {
+				db := useSystemTaskMatrixDB(t, dialect)
+				require.NoError(t, db.AutoMigrate(&ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))
+				t.Cleanup(func() {
+					require.NoError(t, db.Migrator().DropTable(&ConversationHit{}, &ConversationBody{}, &ConversationRecord{}))
+				})
+				for i := range 100 {
+					record := ConversationRecord{UserID: 7, CreatedAt: int64(i + 1)}
+					content := types.ConversationContent{Input: []types.ConversationPart{{Role: "user", Kind: "text", Text: fmt.Sprintf("Question %d", i+1)}}}
+					require.NoError(t, CreateConversationRecord(&record, content))
+				}
+				counter := &conversationQueryCounter{Interface: db.Logger}
+				DB = db.Session(&gorm.Session{Logger: counter})
+				var singleRecordReads int
+				for _, size := range []int{1, 20, 100} {
+					counter.reads = 0
+					page, total, err := ListConversationRecords(t.Context(), ConversationFilter{UserID: 7}, 0, size)
+					require.NoError(t, err)
+					require.EqualValues(t, 100, total)
+					require.Len(t, page, size)
+					for i, item := range page {
+						assert.Equal(t, fmt.Sprintf("Question %d", 100-i), item.Title)
+					}
+					t.Logf("standalone requests per page: %d, database reads: %d", size, counter.reads)
+					if size == 1 {
+						singleRecordReads = counter.reads
+					} else {
+						assert.Equal(t, singleRecordReads, counter.reads, "listing more independent requests must not add a database round trip")
+					}
+				}
+			})
 			t.Run("named-custom-filter", func(t *testing.T) {
 				db := useSystemTaskMatrixDB(t, dialect)
 				require.NoError(t, db.AutoMigrate(&Option{}, &ConversationRecord{}, &ConversationBody{}, &ConversationHit{}))

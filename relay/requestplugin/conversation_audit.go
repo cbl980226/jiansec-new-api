@@ -367,6 +367,38 @@ func (i *conversationInspection) scanBody(ctx context.Context, body []byte, form
 	return patched, immutable, errors.Join(err, attachmentErr)
 }
 
+// inspectIngress decides which body may proceed to the ingress plugins.
+// The caller applies the decision to its request, event or preview.
+func (i *conversationInspection) inspectIngress(ctx context.Context, body []byte, form *formBody, media *requestMedia, lengths map[string]int) (Outcome, error) {
+	patched, immutable, err := i.scanBody(ctx, body, form, media, false, lengths)
+	if err != nil {
+		return i.ingressFailure(body), err
+	}
+	if immutable || i.Mode == "block" && len(i.Findings) > 0 {
+		markConversationFindings(i.Findings, "blocked")
+		return Outcome{Rejected: &Rejection{Code: "sensitive_content"}}, nil
+	}
+	if i.Mode == "replace" {
+		return Outcome{Body: patched}, nil
+	}
+	return Outcome{Body: body}, nil
+}
+
+func (i *conversationInspection) ingressFailure(original []byte) Outcome {
+	i.InspectionFailed = true
+	if i.Mode == "audit" {
+		return Outcome{Body: original}
+	}
+	return Outcome{Failed: &Failure{Class: "inspection_failed"}}
+}
+
+func (i *conversationInspection) recordIngressReplacement() {
+	i.replacedInput = true
+	if i.options == nil {
+		markConversationFindings(i.Findings, "replaced")
+	}
+}
+
 // inspectConversation runs once before ordinary ingress plugins. The retention
 // middleware has already captured the original body; all parsing, retries and
 // upstream conversions subsequently consume the policy-adjusted body.
@@ -377,11 +409,9 @@ func inspectConversation(c *gin.Context, format relaytypes.RelayFormat, inspecti
 	if inspection == nil || inspection.Mode == "off" {
 		return false, nil
 	}
-	audit := inspection.ConversationAudit
-	mode := audit.Mode
 	common.SetContextKey(c, constant.ContextKeyConversationAudit, inspection)
 	storage, err := common.GetBodyStorage(c)
-	var body, patched []byte
+	var body []byte
 	var form *formBody
 	if err == nil {
 		body, err = storage.Bytes()
@@ -393,47 +423,36 @@ func inspectConversation(c *gin.Context, format relaytypes.RelayFormat, inspecti
 			}
 		}
 	}
-	if err == nil {
-		lengths, _ := common.GetContextKeyType[map[string]int](c, constant.ContextKeyConversationInputLengths)
-		var immutable bool
-		patched, immutable, err = inspection.scanBody(c.Request.Context(), body, form, media, false, lengths)
-		if err == nil && immutable {
-			markConversationFindings(audit.Findings, "blocked")
-			audit.Attempts = append(audit.Attempts, inspection.attempt("blocked", ""))
-			return false, settle(c, Outcome{Rejected: &Rejection{Code: "sensitive_content"}})
-		}
-	}
+	var outcome Outcome
 	if err != nil {
-		audit.InspectionFailed = true
-		if mode == "audit" {
-			return false, nil
-		}
-		audit.Attempts = append(audit.Attempts, inspection.attempt("not_sent", ""))
+		outcome = inspection.ingressFailure(body)
+	} else {
+		lengths, _ := common.GetContextKeyType[map[string]int](c, constant.ContextKeyConversationInputLengths)
+		outcome, err = inspection.inspectIngress(c.Request.Context(), body, form, media, lengths)
+	}
+	if outcome.Failed != nil {
+		inspection.Attempts = append(inspection.Attempts, inspection.attempt("not_sent", ""))
 		if errors.Is(err, common.ErrRequestBodyTooLarge) {
 			return false, storeBodyError(err)
 		}
-		return false, settle(c, Outcome{Failed: &Failure{Class: "inspection_failed"}})
+		return false, settle(c, outcome)
 	}
-	if mode == "block" && len(audit.Findings) > 0 {
-		markConversationFindings(audit.Findings, "blocked")
-		audit.Attempts = append(audit.Attempts, inspection.attempt("blocked", ""))
-		return false, settle(c, Outcome{Rejected: &Rejection{Code: "sensitive_content"}})
+	if outcome.Rejected != nil {
+		inspection.Attempts = append(inspection.Attempts, inspection.attempt("blocked", ""))
+		return false, settle(c, outcome)
 	}
-	if mode == "replace" && !bytes.Equal(body, patched) {
+	if !bytes.Equal(body, outcome.Body) {
 		if form != nil {
-			err = form.check(body, patched)
+			err = form.check(body, outcome.Body)
 		}
 		if err == nil {
-			err = (stageBody{form: form}).replace(c, patched)
+			err = (stageBody{form: form}).replace(c, outcome.Body)
 		}
 		if err != nil {
-			audit.Attempts = append(audit.Attempts, inspection.attempt("not_sent", ""))
+			inspection.Attempts = append(inspection.Attempts, inspection.attempt("not_sent", ""))
 			return false, storeBodyError(err)
 		}
-		inspection.replacedInput = true
-		if inspection.options == nil {
-			markConversationFindings(audit.Findings, "replaced")
-		}
+		inspection.recordIngressReplacement()
 	}
 	return inspection.replacedInput, nil
 }
